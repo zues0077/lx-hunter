@@ -53,6 +53,8 @@ const api = {
   sourcesSetUserTag: (id, tag) => ipcRenderer.invoke('sources:setUserTag', { id, tag }),
   // v1.15.1：单条「保留」开关（只守自动删除）
   sourcesSetKeep: (id, keep) => ipcRenderer.invoke('sources:setKeep', { id, keep }),
+  // v1.15.1：需手动更新清单「标记已处理」（按 url，可撤销）
+  manualUpdateSetDone: (url, done) => ipcRenderer.invoke('manualUpdate:setDone', { url, done }),
   // 隔离区试跑（v1.13.12）：只实测、不信任。confirmBlock 用于 block 档二次确认。
   sourcesProbeQuarantined: (id, confirmBlock) => ipcRenderer.invoke('sources:probeQuarantined', { id, confirmBlock: !!confirmBlock }),
   // v1.15 配额可见

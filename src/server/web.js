@@ -701,7 +701,9 @@ route('GET', '/api/sources', guard(() => {
     lastCrawl: store.db.lastCrawl,
     patrol: store.db.patrol || { lastRun: 0 },
     // v1.13.0：服务端处置冻结表（禁用/隔离/删除过的音源，内容更新前不再灌入）
-    veto
+    veto,
+    // v1.15.1：需手动更新清单「已处理」地址（清单渲染时过滤掉）
+    manualUpdateDone: store.manualUpdateDoneUrls()
   }
 }))
 
@@ -882,6 +884,11 @@ route('POST', '/api/sources/set-user-tag', guard(async (req, res, ctx) => {
 route('POST', '/api/sources/set-keep', guard(async (req, res, ctx) => {
   const b = ctx.body || {}
   return hunter.store.setKeep(String(b.id || ''), !!b.keep)
+}))
+// v1.15.1：需手动更新清单「标记已处理」（按 url，可撤销）
+route('POST', '/api/manual-update/set-done', guard(async (req, res, ctx) => {
+  const b = ctx.body || {}
+  return hunter.store.setManualUpdateDone(String(b.url || ''), !!b.done)
 }))
 // 隔离区「试跑一次」（v1.13.13）：只实测、不信任，跑完条目仍在隔离区。
 // A1 修复：桌面端有这条通道，Web 端原先**没有**——但界面上的「试跑一次」按钮照样渲染，

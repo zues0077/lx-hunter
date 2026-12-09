@@ -15,7 +15,7 @@
       <div class="brand-logo">猎</div>
         <div class="brand-text">
           <div class="brand-title">音源猎手</div>
-          <div class="brand-sub">PC 版 v1.15.0</div>
+          <div class="brand-sub">PC 版 v1.15.1</div>
         </div>
         <span class="job-chip" id="jobChip" hidden title="当前有任务在运行；此时再点采集/检测/灌入会被拒绝并记入日志"></span>
     </div>
@@ -68,10 +68,11 @@
         <div class="toolbar">
           <strong>需手动更新</strong>
           <span class="muted" id="manualUpdateSummary"></span>
+          <button class="btn ghost" id="btnManualUpdateToggleDone" hidden style="font-size:12px">查看已处理</button>
           <button class="btn ghost" id="btnManualUpdateRefresh">刷新</button>
         </div>
         <div id="manualUpdateList" class="muted">无</div>
-        <p class="muted" style="font-size:12px;line-height:1.6">这些更新地址程序采不了（网盘需登录 / 是安装包 / 内容身份不符），请你自己打开判断是否需要手动下载更新。脚本直链与下载页里的脚本已自动采集，不在这里。</p>
+        <p class="muted" style="font-size:12px;line-height:1.6">这些更新地址程序采不了（网盘需登录 / 是安装包 / 内容身份不符），请你自己打开判断是否需要手动下载更新。脚本直链与下载页里的脚本已自动采集，不在这里。你手动下载更新好后，点「标记已处理」把它从清单里消掉；误标了可在「查看已处理」里撤销。</p>
       </div>
 
       <div class="card">

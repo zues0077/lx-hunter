@@ -759,7 +759,9 @@ ipcMain.handle('sources:get', guard(() => {
     lastCrawl: store.db.lastCrawl,
     patrol: store.db.patrol || { lastRun: 0 },
     // v1.14.2：与 Web 版一致，顶层带出冻结表（徽章时间 / 重新核对结果需要）
-    veto
+    veto,
+    // v1.15.1：需手动更新清单「已处理」地址（清单渲染时过滤掉）
+    manualUpdateDone: store.manualUpdateDoneUrls()
   }
 }))
 
@@ -846,6 +848,8 @@ ipcMain.handle('sources:trustObf', guard((e, args) => hunter.trustObfSource(Stri
 ipcMain.handle('sources:setUserTag', guard((e, args) => hunter.store.setUserTag(String((args || {}).id || ''), (args || {}).tag)))
 // v1.15.1：单条「保留」开关（私人音源，只守自动删除）
 ipcMain.handle('sources:setKeep', guard((e, args) => hunter.store.setKeep(String((args || {}).id || ''), !!(args || {}).keep)))
+// v1.15.1：需手动更新清单「标记已处理」（按 url，可撤销）
+ipcMain.handle('manualUpdate:setDone', guard((e, args) => hunter.store.setManualUpdateDone(String((args || {}).url || ''), !!(args || {}).done)))
 // 混淆隔离：试跑一次（v1.13.12）——只实测、不信任。
 //
 // 配额与串行逻辑在 core/probeQueue.js（v1.13.13 抽出），原因：

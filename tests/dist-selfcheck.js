@@ -773,7 +773,7 @@ ck('vm-blocked 干扰修复：排除 after-import（否则永不自动解冻）'
 ck('桌面 sources:get 挂载逐条 veto + 顶层 veto（与 Web 一致）', (() => {
   const s = read('src/main/index.js')
   const m = s.match(/ipcMain\.handle\('sources:get'[\s\S]*?\n\}\)\)/)
-  return !!m && /veto\[s\.id\]/.test(m[0]) && /const veto = store\.db\.veto \|\| \{\}/.test(m[0]) && /\n    veto\n/.test(m[0])
+  return !!m && /veto\[s\.id\]/.test(m[0]) && /const veto = store\.db\.veto \|\| \{\}/.test(m[0]) && /\n    veto[,\n]/.test(m[0])
 })())
 // 单实例锁：防多开同时写同一份数据目录
 ck('桌面单实例锁 requestSingleInstanceLock',

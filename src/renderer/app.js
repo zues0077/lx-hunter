@@ -33,6 +33,9 @@ const state = {
   imported: {},
   patrol: { lastRun: 0 },
   lastCrawl: 0,
+  // v1.15.1：需手动更新清单里点过「已处理」的地址（按 url），loadSources 时刷新
+  manualUpdateDone: [],
+  manualUpdateShowDone: false,   // 是否展开「已处理」区（含撤销入口）
   selected: new Set(),
   filter: 'all',
   query: '',
@@ -302,6 +305,30 @@ document.addEventListener('click', async ev => {
       toast(next ? '已设保留：巡检失效只禁用、绝不自动删除' : '已取消保留：恢复普通源待遇（可被自动删除）', 'ok')
       if (typeof loadSources === 'function') await loadSources()
     } catch (e) { toast('保留设置没成功：' + String((e && e.message) || e), 'err') }
+    return
+  }
+  // v1.15.1：需手动更新清单的「标记已处理 / 撤销 / 查看已处理」
+  const mDoneBtn = ev.target && ev.target.closest && ev.target.closest('[data-manual-done]')
+  const mUndoBtn = ev.target && ev.target.closest && ev.target.closest('[data-manual-undo]')
+  if (mDoneBtn || mUndoBtn) {
+    ev.preventDefault(); ev.stopPropagation()
+    const btn = mDoneBtn || mUndoBtn
+    const url = btn.getAttribute(mDoneBtn ? 'data-manual-done' : 'data-manual-undo')
+    const done = !!mDoneBtn
+    try {
+      if (typeof api.manualUpdateSetDone !== 'function') { toast('当前环境不支持标记已处理', 'warn'); return }
+      const r = await api.manualUpdateSetDone(url, done)
+      if (r && r.ok === false) { toast('操作没成功：' + (r.error || ''), 'err'); return }
+      toast(done ? '已标记为处理过，不再提示' : '已撤销，重新列入待处理', 'ok')
+      if (typeof loadSources === 'function') await loadSources()
+    } catch (e) { toast('操作没成功：' + String((e && e.message) || e), 'err') }
+    return
+  }
+  const mToggleBtn = ev.target && ev.target.closest && ev.target.closest('#btnManualUpdateToggleDone')
+  if (mToggleBtn) {
+    ev.preventDefault(); ev.stopPropagation()
+    state.manualUpdateShowDone = !state.manualUpdateShowDone
+    renderManualUpdate()
     return
   }
   const applyBtn = ev.target && ev.target.closest && ev.target.closest('[data-ai-apply]')
@@ -2067,6 +2094,8 @@ async function loadSources() {
   state.imported = r.data.imported || {}
   state.patrol = r.data.patrol || { lastRun: 0 }
   state.lastCrawl = r.data.lastCrawl || 0
+  // v1.15.1：需手动更新清单里点过「已处理」的地址（按 url）
+  state.manualUpdateDone = Array.isArray(r.data.manualUpdateDone) ? r.data.manualUpdateDone : []
   await loadAiHints()   // AI 结论 chip 与音源库 / 隔离区共用同一份 Map；失败静默
   clampPage()
   renderStats()
@@ -2100,12 +2129,15 @@ function renderCrawlInfo() {
  * v1.14：需手动更新清单。
  * 口径：只列「自动追更失败、且被标了 manualReason」的 tip（网盘需登录 / 是 APK / 内容身份不符）。
  * 已自动采到的脚本直链不进这里。按地址去重，把引用它的源名汇总在一行。
+ * v1.15.1：用户点「标记已处理」的地址（state.manualUpdateDone）不再显示主清单，
+ *   可在「查看已处理」里看到并撤销。
  */
 function renderManualUpdate() {
   const card = $('manualUpdateCard')
   const list = $('manualUpdateList')
   const sum = $('manualUpdateSummary')
   if (!card || !list) return
+  const done = new Set(state.manualUpdateDone || [])
   const groups = new Map()   // url → { url, reason, names:Set, versions:Set }
   for (const e of state.sources) {
     if (!e || e.deprecated || !Array.isArray(e.updateTips)) continue
@@ -2120,6 +2152,14 @@ function renderManualUpdate() {
     }
   }
   const rows = [...groups.values()]
+  const pending = rows.filter(r => !done.has(r.url))
+  const handled = rows.filter(r => done.has(r.url))
+  // 「查看已处理」按钮：有已处理项才显示
+  const toggle = $('btnManualUpdateToggleDone')
+  if (toggle) {
+    toggle.hidden = handled.length === 0
+    toggle.textContent = state.manualUpdateShowDone ? '收起已处理' : `查看已处理 (${handled.length})`
+  }
   if (!rows.length) {
     card.hidden = true
     list.innerHTML = '无'
@@ -2127,18 +2167,28 @@ function renderManualUpdate() {
     return
   }
   card.hidden = false
-  if (sum) sum.textContent = `共 ${rows.length} 个地址、涉及 ${new Set(rows.flatMap(r => [...r.names])).size} 个音源`
+  if (sum) sum.textContent = `待处理 ${pending.length} 个地址${handled.length ? `、已处理 ${handled.length} 个` : ''}、共涉及 ${new Set(rows.flatMap(r => [...r.names])).size} 个音源`
   list.classList.remove('muted')
-  list.innerHTML = rows.map(r => {
+  const rowHtml = (r, isDone) => {
     const names = [...r.names].slice(0, 4).join('、') + (r.names.size > 4 ? ` 等 ${r.names.size} 个` : '')
     const vers = r.versions.size ? `（本地 ${[...r.versions].slice(0, 3).join(' / ')}）` : ''
-    return `<div class="manual-row" style="padding:8px 0;border-top:1px solid var(--line,#333)">
-      <div><strong>${esc(names)}</strong>${esc(vers)}</div>
+    const action = isDone
+      ? `<button class="btn ghost" data-manual-undo="${esc(r.url)}" style="font-size:12px;margin-left:8px">撤销</button>`
+      : `<button class="btn ghost" data-manual-done="${esc(r.url)}" style="font-size:12px;margin-left:8px">标记已处理</button>`
+    return `<div class="manual-row" style="padding:8px 0;border-top:1px solid var(--line,#333)${isDone ? ';opacity:0.55' : ''}">
+      <div><strong>${esc(names)}</strong>${esc(vers)}${isDone ? ' ✅已处理' : ''}</div>
       <div class="muted" style="font-size:12px">${esc(r.reason)}</div>
-      <div style="margin-top:4px"><a href="${esc(r.url)}" target="_blank" rel="noreferrer" class="btn ghost" style="font-size:12px">打开下载页</a>
+      <div style="margin-top:4px"><a href="${esc(r.url)}" target="_blank" rel="noreferrer" class="btn ghost" style="font-size:12px">打开下载页</a>${action}
         <code style="font-size:11px;word-break:break-all;margin-left:8px">${esc(r.url)}</code></div>
     </div>`
-  }).join('')
+  }
+  let html = pending.map(r => rowHtml(r, false)).join('')
+  if (!pending.length) html = '<div class="muted" style="padding:8px 0">没有待处理项，全部已标记处理。' + (handled.length ? '' : '') + '</div>'
+  if (handled.length && state.manualUpdateShowDone) {
+    html += `<div style="margin-top:8px;font-size:12px;color:var(--muted,#888)">— 已处理（可撤销）—</div>`
+    html += handled.map(r => rowHtml(r, true)).join('')
+  }
+  list.innerHTML = html
 }
 
 

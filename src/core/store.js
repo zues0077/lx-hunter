@@ -337,6 +337,8 @@ class Store {
     if (!this.db.patrol) this.db.patrol = { lastRun: 0 }
     // v1.10.2 手动删除记录：被删掉的 id 不再由自动采集加回（见 removeSources）
     if (!Array.isArray(this.db.deletedIds)) this.db.deletedIds = []
+    // v1.15.1：需手动更新清单里，用户点「已处理」的地址。按 url 记，清单渲染时过滤掉。
+    if (!Array.isArray(this.db.manualUpdateDone)) this.db.manualUpdateDone = []
     // 兜底：清理进程中断残留的「检测中」标记
     for (const k of Object.keys(this.db.sources)) delete this.db.sources[k].checking
     this.imported = this._read(this.importedFile) || {}
@@ -856,6 +858,28 @@ class Store {
     else delete e.keep
     this.saveDb()
     return { ok: true, id: key, keep: on }
+  }
+
+  /**
+   * v1.15.1：需手动更新清单的「标记已处理」。按 url 记（清单本身按 url 去重分组），
+   * 标记后该地址不再显示；可撤销（done=false）。
+   * @param {string} url 更新地址
+   * @param {boolean} done true=标记已处理，false=撤销
+   * @returns {{ok:boolean, url:string, done:boolean}}
+   */
+  setManualUpdateDone (url, done) {
+    const key = String(url || '')
+    if (!key) throw new Error('缺少更新地址，无法标记已处理')
+    if (!Array.isArray(this.db.manualUpdateDone)) this.db.manualUpdateDone = []
+    const i = this.db.manualUpdateDone.indexOf(key)
+    if (done && i < 0) this.db.manualUpdateDone.push(key)
+    if (!done && i >= 0) this.db.manualUpdateDone.splice(i, 1)
+    this.saveDb()
+    return { ok: true, url: key, done: !!done }
+  }
+
+  manualUpdateDoneUrls () {
+    return Array.isArray(this.db.manualUpdateDone) ? this.db.manualUpdateDone.slice() : []
   }
 
   /**
