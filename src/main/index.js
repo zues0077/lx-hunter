@@ -844,6 +844,8 @@ ipcMain.handle('repos:unblock', guard((e, args) => hunter.unblockRepo(String((ar
 ipcMain.handle('sources:trustObf', guard((e, args) => hunter.trustObfSource(String((args || {}).id || ''), !!(args || {}).trust)))
 // v1.15 P2：用户自定义标签
 ipcMain.handle('sources:setUserTag', guard((e, args) => hunter.store.setUserTag(String((args || {}).id || ''), (args || {}).tag)))
+// v1.15.1：单条「保留」开关（私人音源，只守自动删除）
+ipcMain.handle('sources:setKeep', guard((e, args) => hunter.store.setKeep(String((args || {}).id || ''), !!(args || {}).keep)))
 // 混淆隔离：试跑一次（v1.13.12）——只实测、不信任。
 //
 // 配额与串行逻辑在 core/probeQueue.js（v1.13.13 抽出），原因：

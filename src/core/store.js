@@ -445,11 +445,11 @@ class Store {
     const usableN = e => (e && e.deep && e.deep.checkedAt) ? usableCount(e) : 0
     const groups = {}   // keeperId -> [members]
     for (const e of Object.values(src)) {
-      if (!e || typeof e !== 'object' || e.fromServer || e.private || !e.contentHash) continue
+      if (!e || typeof e !== 'object' || e.fromServer || !e.contentHash) continue
       // 只处理「被同名旧版本裁决废掉、且指向仍在的 keeper」的条目（deprecated=true 正是迁移对象）
       if (!e.deprecated || !/^同名旧版本/.test(String(e.dupReason || '')) || !e.dupOf) continue
       const keeper = src[e.dupOf]
-      if (!keeper || keeper === e || keeper.fromServer || keeper.private) continue
+      if (!keeper || keeper === e || keeper.fromServer) continue
       ;(groups[e.dupOf] || (groups[e.dupOf] = [])).push(e)
     }
     for (const keeperId of Object.keys(groups)) {
@@ -838,6 +838,27 @@ class Store {
   clearSources() { this.db.sources = {}; this.db.deletedIds = []; this.saveDb() }
 
   /**
+   * v1.15.1：单条「保留」开关（只守自动删除这一条）。
+   * 没设（缺省/false）= 与普通源完全一样，连续失效达阈值会被巡检自动删除；
+   * 设了 true = 巡检失效只自动禁用，绝不自动删除。其余待遇（重测/失效累计/
+   * 去重/AI 复检）不受影响。只对私人音源开放（UI 层限制），core 层不强制。
+   * @param {string} id 音源 id
+   * @param {boolean} keep true=保留（不自动删除），false=清除（恢复普通待遇）
+   * @returns {{ok:boolean, id:string, keep:boolean}}
+   */
+  setKeep (id, keep) {
+    const key = String(id || '')
+    if (!key) throw new Error('缺少音源 id，无法设置保留')
+    const e = this.db.sources[key]
+    if (!e) throw new Error('音源不存在：' + key)
+    const on = !!keep
+    if (on) e.keep = true
+    else delete e.keep
+    this.saveDb()
+    return { ok: true, id: key, keep: on }
+  }
+
+  /**
    * v1.15 P2：用户自定义标签（单点写入，只改 userTag）。
    * 采集/更新/导入流程不得覆盖此字段——它与 releaseTag 是两条独立字段，
    * 都不写进 name/lxName/scriptVersion（那会破坏 identity.normName / 同名裁决 / 去重分组）。
@@ -860,9 +881,11 @@ class Store {
   /**
    * 导入单个音源并标记「私人」（v1.10.0）：
    *  - id 固定为 private::<文件名>，repo 标「私人音源」，条目带 private:true；
-   *  - 私人源受保护：不参与去重废弃，且完全不参与健康巡检（不重测、不累计失效、
-   *    不自动禁用/删除，见 hunter.js buildPatrolItems）；用户仍可手动检测与灌入；
-   *  - 同名（同文件名）重复导入 = 更新：换 code/hash、重置检测结果，保留原 addedAt。
+   *  - v1.15（用户 2026-12-08 拍板「彻底齐平」）：私人源与普通源同等待遇——
+   *    参与巡检（含自动禁用/删除）、参与去重废弃与质量淘汰、参与 AI 复检调度。
+   *    private 标记只用于界面显示「私人」徽章，不再带来任何裁决豁免。
+   *  - 同名（同文件名）重复导入 = 更新：内容变了才重置检测结果；
+   *    内容没变（hash 相同）保留原检测证据与更新信号，避免重导入白丢一轮深检。
    * @param {string} name 文件名（如 xxx.js，可不带扩展名）
    * @param {string} code 脚本全文
    * @returns {{entry:object, added:boolean, updated:boolean}}
@@ -876,6 +899,11 @@ class Store {
     const id = 'private::' + clean
     const prev = this.db.sources[id]
     const score = scoreEntry(clean + '.js', text)
+    const hash = sha256Str(text)
+    // v1.15：内容没变就不该重置检测结果。原来重复导入一律 deep:null / usable:false /
+    // lastCheck:0，用户重新导入同一个文件（或只是换了个文件名）就把之前跑完的深检证据丢了，
+    // 下次还得整轮重测。现在只在内容真的变了（hash 不同）时才重置。
+    const sameContent = !!(prev && prev.contentHash === hash)
     const entry = {
       id,
       repo: '私人音源',
@@ -883,20 +911,31 @@ class Store {
       url: '',
       name: clean,
       code: text,
-      contentHash: sha256Str(text),
+      contentHash: hash,
       suspectScore: score,
-      status: 'unknown',
+      status: sameContent && prev.status ? prev.status : 'unknown',
       suspected: score >= 4,
-      usable: false,
+      usable: sameContent ? !!prev.usable : false,
       size: text.length,
       addedAt: prev && prev.addedAt ? prev.addedAt : Date.now(),
-      lastCheck: 0,
-      deep: null,
+      lastCheck: sameContent ? (prev.lastCheck || 0) : 0,
+      deep: sameContent ? (prev.deep || null) : null,
       private: true
     }
     if (prev) {
       // 重复导入视为更新：旧内容换新，检测与可用性重置，废弃标记撤销（内容已是新的）
       if (prev.deprecated) { entry.dupOf = null; entry.dupReason = null }
+      // 用户主动设的「保留」与「标签」是个人意愿，内容变了也不能丢（重导入同一文件不该重置）
+      if (prev.keep) entry.keep = true
+      if (prev.userTag) entry.userTag = prev.userTag
+      // 内容没变时把上次的更新信号、探测记录等一并保留，别让重导入清空这些证据
+      if (sameContent) {
+        if (Array.isArray(prev.updateTips)) entry.updateTips = prev.updateTips
+        if (Array.isArray(prev.followedUpdateUrls)) entry.followedUpdateUrls = prev.followedUpdateUrls
+        if (prev.probe) entry.probe = prev.probe
+        if (prev.validTier) entry.validTier = prev.validTier
+        if (prev.lxName) entry.lxName = prev.lxName
+      }
     }
     // 手动重新导入同名私人音源 = 明确恢复，解除「不再采集」记录
     this.db.deletedIds = this.deletedIds().filter(x => x !== id)

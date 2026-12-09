@@ -162,11 +162,11 @@ console.log('=== C. P1-1：巡检门槛与灌入同口径（空串 code 不进�
     a: { url: 'https://x/a.js' },                       // 有地址 → 巡检
     b: { url: '', code: '// real code' },                // 有正文 → 巡检
     c: { url: '', code: '' },                            // 空串正文 → 不巡检（本次修复点）
-    d: { url: '', private: true, code: '// private' }    // 私人源 → 不巡检
+    d: { url: '', private: true, code: '// private' }    // 私人源 → v1.15 起与普通源齐平，照常巡检
   }
   const items = buildPatrolItems(imported, sources, new Set(['lx-a', 'lx-b', 'lx-c', 'lx-d']))
-  eq('巡检条目数', items.length, 2)
-  eq('入选的是有地址 + 有正文的两条', items.map(x => x.srcId).sort().join(','), 'a,b')
+  eq('巡检条目数', items.length, 3)
+  eq('入选的是有地址 + 有正文的两条 + 私人源', items.map(x => x.srcId).sort().join(','), 'a,b,d')
 }
 
 console.log('=== D. P1-2/P1-3：初筛不等于平手；0 样本不算已打分 ===')

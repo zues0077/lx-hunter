@@ -288,6 +288,22 @@ document.addEventListener('click', async ev => {
     } catch (e) { toast('标签没设成：' + String((e && e.message) || e), 'err') }
     return
   }
+  // v1.15.1：私人音源「保留」开关——只守自动删除，其余待遇不变
+  const keepBtn = ev.target && ev.target.closest && ev.target.closest('[data-keep-id]')
+  if (keepBtn) {
+    ev.preventDefault(); ev.stopPropagation()
+    const kid = keepBtn.getAttribute('data-keep-id')
+    const src = (state.sources || []).find(s => String(s.id) === String(kid)) || {}
+    const next = !src.keep
+    try {
+      if (typeof api.sourcesSetKeep !== 'function') { toast('当前环境不支持保留设置', 'warn'); return }
+      const r = await api.sourcesSetKeep(kid, next)
+      if (r && r.ok === false) { toast('保留设置没成功：' + (r.error || ''), 'err'); return }
+      toast(next ? '已设保留：巡检失效只禁用、绝不自动删除' : '已取消保留：恢复普通源待遇（可被自动删除）', 'ok')
+      if (typeof loadSources === 'function') await loadSources()
+    } catch (e) { toast('保留设置没成功：' + String((e && e.message) || e), 'err') }
+    return
+  }
   const applyBtn = ev.target && ev.target.closest && ev.target.closest('[data-ai-apply]')
   if (applyBtn) {
     ev.preventDefault(); ev.stopPropagation()
@@ -2060,6 +2076,7 @@ async function loadSources() {
   if (state.config && Array.isArray(state.config.repos)) renderRepoList()
   renderPatrolInfo()
   renderCrawlInfo()
+  renderManualUpdate()
 }
 
 /** 上次爬取时间（爬取页工具栏；启用定时爬取后会随增量爬取自动刷新） */
@@ -2078,6 +2095,52 @@ function renderCrawlInfo() {
   el.textContent = '上次爬取：' + s
   el.title = '上次爬取：' + s + '。启用定时爬取后（设置页），应用会按间隔自动增量爬取：只收新音源与内容更新，已抓取的不重抓'
 }
+
+/**
+ * v1.14：需手动更新清单。
+ * 口径：只列「自动追更失败、且被标了 manualReason」的 tip（网盘需登录 / 是 APK / 内容身份不符）。
+ * 已自动采到的脚本直链不进这里。按地址去重，把引用它的源名汇总在一行。
+ */
+function renderManualUpdate() {
+  const card = $('manualUpdateCard')
+  const list = $('manualUpdateList')
+  const sum = $('manualUpdateSummary')
+  if (!card || !list) return
+  const groups = new Map()   // url → { url, reason, names:Set, versions:Set }
+  for (const e of state.sources) {
+    if (!e || e.deprecated || !Array.isArray(e.updateTips)) continue
+    const nm = e.lxName || e.scriptName || e.name || e.id
+    const ver = e.scriptVersion || ''
+    for (const tip of e.updateTips) {
+      if (!tip || !tip.url || !tip.manualReason) continue
+      let g = groups.get(tip.url)
+      if (!g) { g = { url: tip.url, reason: tip.manualReason, names: new Set(), versions: new Set() }; groups.set(tip.url, g) }
+      g.names.add(nm)
+      if (ver) g.versions.add(ver)
+    }
+  }
+  const rows = [...groups.values()]
+  if (!rows.length) {
+    card.hidden = true
+    list.innerHTML = '无'
+    if (sum) sum.textContent = ''
+    return
+  }
+  card.hidden = false
+  if (sum) sum.textContent = `共 ${rows.length} 个地址、涉及 ${new Set(rows.flatMap(r => [...r.names])).size} 个音源`
+  list.classList.remove('muted')
+  list.innerHTML = rows.map(r => {
+    const names = [...r.names].slice(0, 4).join('、') + (r.names.size > 4 ? ` 等 ${r.names.size} 个` : '')
+    const vers = r.versions.size ? `（本地 ${[...r.versions].slice(0, 3).join(' / ')}）` : ''
+    return `<div class="manual-row" style="padding:8px 0;border-top:1px solid var(--line,#333)">
+      <div><strong>${esc(names)}</strong>${esc(vers)}</div>
+      <div class="muted" style="font-size:12px">${esc(r.reason)}</div>
+      <div style="margin-top:4px"><a href="${esc(r.url)}" target="_blank" rel="noreferrer" class="btn ghost" style="font-size:12px">打开下载页</a>
+        <code style="font-size:11px;word-break:break-all;margin-left:8px">${esc(r.url)}</code></div>
+    </div>`
+  }).join('')
+}
+
 
 function renderStats() {
   const s = state.sources.filter(e => !e.deprecated)
@@ -2756,8 +2819,12 @@ function rowHtml(e) {
   const nm = displayName(e)
   const vt = e.validTier ? `<span class="vt vt-${e.validTier}" title="探针置信：${vtLabel(e.validTier)}">${vtLabel(e.validTier)}</span>` : ''
   const al = apiAliveBadge(e)
-  // 私人音源：手动导入的个人源，不参与去重废弃，也不参与健康巡检（可手动检测/灌入）
-  const priv = e.private ? '<span class="badge private" title="私人音源：手动导入，不参与去重废弃，也不参与健康巡检（不会被自动重测、禁用或删除）；可在音源库手动检测 / 灌入">私人</span>' : ''
+  // 私人音源：手动导入的个人源。v1.15 起与普通源齐平（参与巡检/去重/AI 复检），
+  // 徽章只用来标识来源，不再代表任何豁免
+  const priv = e.private
+    ? '<span class="badge private" title="私人音源：由你手动导入的脚本。v1.15 起与普通源同等待遇——参与健康巡检、去重裁决与 AI 复检，可手动检测 / 灌入">私人</span>' +
+      `<button class="badge keep-toggle${e.keep ? ' on' : ''}" data-keep-id="${esc(e.id)}" title="${e.keep ? '已设保留：巡检失效只禁用、绝不自动删除。点此取消' : '设保留：巡检失效只禁用、不自动删除（默认不设，与普通源一样会被自动删）'}">${e.keep ? '🔒保留' : '＋保留'}</button>`
+    : ''
   // (服务端) 占位条目是本地快照，不是服务端实时视图。断线时给一个灰色行级角标，
   // 免得用户拿它当成「服务端上还挂着」去做删除决策（显隐由 body.conn-offline 控制，
   // connOk 变化时不必整表重建）。
@@ -3323,6 +3390,8 @@ $('logFilterModule').addEventListener('change', applyLogFilter)
 $('logFilterLevel').addEventListener('change', applyLogFilter)
 
 // ---------------- 爬取 / 检测 ----------------
+$('btnManualUpdateRefresh').addEventListener('click', () => loadSources())
+
 $('btnCrawl').addEventListener('click', async () => {
   setBusy(true)
   $('progStep').textContent = '开始爬取…'
@@ -4493,7 +4562,7 @@ $('btnImportSingle').addEventListener('click', async () => {
   if (!r.ok) return toast('导入失败: ' + (r.error || '未知错误'), 'err')
   if (!r.data || !r.data.imported) return
   const d = r.data
-  toast(`${d.updated ? '已更新私人音源' : '已导入私人音源'}「${d.entry ? d.entry.name : d.name}」（不参与去重与巡检），可在音源库里手动检测 / 灌入`, 'ok')
+  toast(`${d.updated ? '已更新私人音源' : '已导入私人音源'}「${d.entry ? d.entry.name : d.name}」，可在音源库里手动检测 / 灌入`, 'ok')
   state.selected.clear()
   state.page = 1
   loadSources()

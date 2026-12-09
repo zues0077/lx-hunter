@@ -234,6 +234,8 @@
     sourcesTrustObf: (id, trust) => call('/api/sources/trust-obf', { id, trust }),
     // v1.15 P2：用户自定义标签
     sourcesSetUserTag: (id, tag) => call('/api/sources/set-user-tag', { id, tag }),
+    // v1.15.1：单条「保留」开关（只守自动删除）
+    sourcesSetKeep: (id, keep) => call('/api/sources/set-keep', { id, keep }),
     // 隔离区「试跑一次」（v1.13.13）—— 与 preload.js 同名同签名。
     // A1 修复：这条原先在 Web 端缺失，但 app.js 是两端共用的，按钮会渲染出来、点了必失败。
     sourcesProbeQuarantined: (id, confirmBlock) => call('/api/sources/probe-quarantined', { id, confirmBlock: !!confirmBlock }),

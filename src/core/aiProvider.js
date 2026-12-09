@@ -74,8 +74,17 @@ async function chat(provider, messages, opts) {
     if (typeof text !== 'string' || !text.trim()) return { ok: false, error: 'AI 中转站返回内容为空' }
     return { ok: true, text: text.trim(), raw: data }
   } catch (e) {
-    const msg = String((e && e.name === 'AbortError') ? '请求超时' : ((e && e.message) || e))
-    return { ok: false, error: 'AI 请求失败：' + msg.slice(0, 120) }
+    if (e && e.name === 'AbortError') return { ok: false, error: 'AI 请求失败：请求超时' }
+    // Node 的 fetch 把真实原因埋在 e.cause（ECONNREFUSED / ENOTFOUND / CERT_* / ETIMEDOUT…），
+    // 外层只有一句 "fetch failed"。只取 e.message 的话界面永远只看到 fetch failed，
+    // 分不清是 DNS 挂了、证书不对、还是端口不通（v1.15.1 修）。
+    const cause = e && e.cause
+    const detail = cause && (cause.code || cause.message)
+      ? String(cause.code || '') + (cause.code && cause.message ? ' ' : '') + String(cause.message || '')
+      : ''
+    const base = String((e && e.message) || e)
+    const msg = detail && detail !== base ? base + '（' + detail + '）' : base
+    return { ok: false, error: 'AI 请求失败：' + msg.slice(0, 180) }
   } finally {
     if (timer) clearTimeout(timer)
   }

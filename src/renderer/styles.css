@@ -620,6 +620,16 @@ html[data-theme="light"] .auth-bg-toggle:hover { background: #fff; }
   background: color-mix(in srgb, var(--accent-2) 18%, transparent);
   border: 1px solid var(--accent-2); color: var(--accent-2);
 }
+/* v1.15.1：私人音源「保留」开关（只守自动删除） */
+.badge.keep-toggle {
+  cursor: pointer; user-select: none;
+  background: transparent; border: 1px dashed var(--line, #555); color: var(--muted, #999);
+}
+.badge.keep-toggle:hover { border-style: solid; color: var(--warn, #e0a800); }
+.badge.keep-toggle.on {
+  background: color-mix(in srgb, var(--warn, #e0a800) 18%, transparent);
+  border: 1px solid var(--warn, #e0a800); color: var(--warn, #e0a800);
+}
 .repo-origin.origin-web {
   background: color-mix(in srgb, var(--ok) 15%, transparent);
   color: var(--ok); border-color: var(--ok);

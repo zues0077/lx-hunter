@@ -121,7 +121,7 @@ console.log('--- ② aiSchedulePlan：关闭 / 到期 / 未到期 / 时段外 --
   ok(typeof desc === 'string' && /仅失败源/.test(desc) && /20条/.test(desc), 'describeNextAIReview 输出可读中文描述')
 })()
 
-console.log('--- ③ selectScope：各范围筛选 / limit 截断 / 排除 deprecated+private ---')
+console.log('--- ③ selectScope：各范围筛选 / limit 截断 / 排除 deprecated（v1.15 起不再排除 private） ---')
 ;(() => {
   const sources = [
     { id: 's-failed', error: 'timeout', deep: { checkedAt: T0 } },
@@ -134,17 +134,20 @@ console.log('--- ③ selectScope：各范围筛选 / limit 截断 / 排除 depre
     { id: 's-private', error: 'x', private: true }
   ]
   const failed = selectScope(sources, 'failed', 20, T0)
-  ok(failed.join(',') === 's-failed,s-dead,s-quarantined', 'failed 范围命中 error / dead / quarantined')
+  ok(failed.join(',') === 's-failed,s-dead,s-quarantined,s-private', 'failed 范围命中 error / dead / quarantined（v1.15 起含 private）')
   const fresh = selectScope(sources, 'new', 20, T0)
-  ok(fresh.join(',') === 's-new,s-fresh', 'new 范围命中未检新源')
-  ok(selectScope(sources, 'quarantined', 20, T0).join(',') === 's-failed,s-dead,s-quarantined',
-    'v1.15 旧值 quarantined 重定向到 failed（含隔离源，与做减法后口径一致）')
-  ok(selectScope(sources, 'all', 20, T0).length === 6, 'all 范围取全部有效条目')
+  ok(fresh.join(',') === 's-new,s-fresh,s-private', 'new 范围命中未检新源（v1.15 起含 private）')
+  ok(selectScope(sources, 'quarantined', 20, T0).join(',') === 's-failed,s-dead,s-quarantined,s-private',
+    'v1.15 旧值 quarantined 重定向到 failed（含隔离源与 private，与做减法后口径一致）')
+  ok(selectScope(sources, 'all', 20, T0).length === 7, 'all 范围取全部有效条目（private 也参与，v1.15 齐平）')
   ok(selectScope(sources, 'all', 2, T0).join(',') === 's-failed,s-dead', 'limit=2 正确截断')
   for (const scope of ['new', 'failed', 'quarantined', 'all']) {
     const got = selectScope(sources, scope, 20, T0)
-    ok(got.indexOf('s-deprecated') === -1 && got.indexOf('s-private') === -1, scope + ' 范围均排除 deprecated / private')
+    ok(got.indexOf('s-deprecated') === -1, scope + ' 范围排除 deprecated')
   }
+  // v1.15：私人源不再排除，与普通源齐平
+  ok(selectScope(sources, 'all', 20, T0).indexOf('s-private') >= 0, 'all 范围包含 private（齐平后不再豁免）')
+  ok(selectScope(sources, 'failed', 20, T0).indexOf('s-private') >= 0, 'failed 范围包含 private（它有 error）')
   ok(sources.length === 8, 'selectScope 不修改传入数组')
 })()
 

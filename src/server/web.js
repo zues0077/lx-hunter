@@ -878,6 +878,11 @@ route('POST', '/api/sources/set-user-tag', guard(async (req, res, ctx) => {
   const b = ctx.body || {}
   return hunter.store.setUserTag(String(b.id || ''), b.tag)
 }))
+// v1.15.1：单条「保留」开关（私人音源，只守自动删除）
+route('POST', '/api/sources/set-keep', guard(async (req, res, ctx) => {
+  const b = ctx.body || {}
+  return hunter.store.setKeep(String(b.id || ''), !!b.keep)
+}))
 // 隔离区「试跑一次」（v1.13.13）：只实测、不信任，跑完条目仍在隔离区。
 // A1 修复：桌面端有这条通道，Web 端原先**没有**——但界面上的「试跑一次」按钮照样渲染，
 // 点了必然失败（web-bridge 没这个方法 → 前端报「试跑失败」）。补上路由让两端行为一致。

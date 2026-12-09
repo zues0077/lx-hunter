@@ -92,7 +92,20 @@ function loadHunterWithFakeNet (fetchImpl) {
 }
 
 const NO_NET = () => ({ res: null, url: '', mirror: null, attempts: [{ mirror: 'stub', error: '测试桩：不联网' }] })
-const WITH_SCRIPT = (u) => ({ res: { ok: true, status: 200, text: async () => NEW_SCRIPT }, url: u, mirror: 'stub', attempts: [] })
+
+/**
+ * v1.14：内容身份校验上线后，「入库」多了一道条件——下载到的脚本 @name 必须与本源一致。
+ * 所以桩内容不能再写死一个名字，得按被测条目的名字生成。
+ */
+function mkScript (name, version) {
+  return '/** @name ' + name + ' */\n/* @version ' + (version || '2.0.0') + ' */\nglobalThis.lx={EVENT_NAMES:{request:"request"},on(){},request(){}};\n'
+}
+/** 所有地址都返回「某个名字的脚本」 */
+const WITH_SCRIPT_NAMED = (name, version) => (u) => ({
+  res: { ok: true, status: 200, headers: { get: () => 'application/javascript' }, arrayBuffer: async () => Buffer.from(mkScript(name, version)) },
+  url: u, mirror: 'stub', attempts: []
+})
+const WITH_SCRIPT = WITH_SCRIPT_NAMED('新版音源', '2.0.0')
 
 function mkHunter (HunterCls, entries) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lxh-r9-'))
@@ -240,10 +253,13 @@ async function main () {
   }
 
   // ==========================================================================
-  console.log('\n=== ④ _followUpdateTips：陌生伪造域名被拒（不下载、不入库） ===')
+  console.log('\n=== ④ _followUpdateTips：陌生域名 + 内容身份不符 → 不入库（v1.14 口径） ===')
+  //   v1.14 起：域名不再是硬闸门（豆包托管 GitHub、星海备用域都被误伤过），
+  //   改成「照常下载 + 内容身份校验」。所以这里断言的是「身份不符 → 不入库」，
+  //   而不是旧的「陌生域名 → 连下载都不发起」。
   // ==========================================================================
   {
-    const { Hunter: H, fetched } = loadHunterWithFakeNet(NO_NET)
+    const { Hunter: H, fetched } = loadHunterWithFakeNet(WITH_SCRIPT_NAMED('完全不相干的玩意儿', '9.9.9'))
     const h = mkHunter(H, {
       evil: mkEntry('evil', ['music-api.gdstudio.xyz'], [
         { url: 'https://evil.attacker.tld/payload.js', msg: '伪造更新' }
@@ -251,9 +267,11 @@ async function main () {
     })
     await h._followUpdateTips({})
     const sources = Object.keys(h.store.db.sources || {})
-    ok('伪造域名没被入库（库里仍只有原来那一条）', sources.length === 1, JSON.stringify(sources))
-    ok('伪造域名没被下载', fetched.length === 0, JSON.stringify(fetched))
-    ok('记了跳过日志', h.logs.some(l => /追更跳过/.test(l.msg)), JSON.stringify(h.logs.map(l => l.msg)))
+    const added = sources.filter(id => String(id).indexOf('updateurl::') === 0)
+    ok('身份不符的内容没被入库', added.length === 0, JSON.stringify(sources))
+    ok('仍然发起了下载（域名已降级为软信号）', fetched.length === 1, JSON.stringify(fetched))
+    ok('记了「需手动更新」原因', (h.store.db.sources.evil.updateTips[0] || {}).manualReason != null,
+      JSON.stringify(h.store.db.sources.evil.updateTips))
     cleanup(h)
   }
 
@@ -276,10 +294,10 @@ async function main () {
   }
 
   // ==========================================================================
-  console.log('\n=== ⑥ _followUpdateTips：合法域名（属于该音源自己）通过 → 正常入库 ===')
+  console.log('\n=== ⑥ _followUpdateTips：合法域名 + 身份相符 → 正常入库 ===')
   // ==========================================================================
   {
-    const { Hunter: H, fetched } = loadHunterWithFakeNet(WITH_SCRIPT)
+    const { Hunter: H, fetched } = loadHunterWithFakeNet(WITH_SCRIPT_NAMED('音源 good', '2.0.0'))
     const h = mkHunter(H, {
       good: mkEntry('good', ['music-api.gdstudio.xyz'], [
         { url: 'https://music-api.gdstudio.xyz/v2.js', msg: '正常更新' }
@@ -293,14 +311,17 @@ async function main () {
     ok('入库条目带上 fromUpdateTip 溯源',
       added.length === 1 && h.store.db.sources[added[0]].fromUpdateTip === 'good',
       added.length ? JSON.stringify(h.store.db.sources[added[0]].fromUpdateTip) : 'none')
+    ok('入库条目标为「已验证」（允许参与正常版本裁决）',
+      added.length === 1 && h.store.db.sources[added[0]].updateTipVerified === true,
+      added.length ? JSON.stringify(h.store.db.sources[added[0]].updateTipVerified) : 'none')
     cleanup(h)
   }
 
   // ==========================================================================
-  console.log('\n=== ⑦ ★ 单条追更失败不阻断整轮（一条坏的 + 一条好的 → 好的照样入库） ===')
+  console.log('\n=== ⑦ ★ 单条追更失败不阻断整轮（一条身份不符 + 一条身份相符 → 好的照样入库） ===')
   // ==========================================================================
   {
-    const { Hunter: H, fetched } = loadHunterWithFakeNet(WITH_SCRIPT)
+    const { Hunter: H, fetched } = loadHunterWithFakeNet(WITH_SCRIPT_NAMED('音源 mixed', '2.0.0'))
     const h = mkHunter(H, {
       mixed: mkEntry('mixed', ['music-api.gdstudio.xyz'], [
         { url: 'https://evil.attacker.tld/payload.js', msg: '坏的一条' },
@@ -312,17 +333,18 @@ async function main () {
     ok('整轮没有抛错（坏的不阻断整轮）', threw === null, threw ? String(threw.message) : '')
     const ids = Object.keys(h.store.db.sources || {})
     const added = ids.filter(id => String(id).indexOf('updateurl::') === 0)
-    ok('好的一条照样入库', added.length === 1, JSON.stringify(ids))
-    ok('只下载了那一条好地址', fetched.length === 1 && /gdstudio/.test(fetched[0]), JSON.stringify(fetched))
-    ok('坏的被跳过并记日志', h.logs.some(l => /追更跳过/.test(l.msg)), JSON.stringify(h.logs.map(l => l.msg)))
+    ok('好的一条照样入库（同名同版只留一条）', added.length === 1, JSON.stringify(ids))
+    ok('两条地址都发起了下载（域名不再是闸门）', fetched.length === 2, JSON.stringify(fetched))
     cleanup(h)
   }
 
   // ==========================================================================
-  console.log('\n=== ⑧ 被跳过的 tip 不记进 followedUpdateUrls（下轮还能再试） ===')
+  console.log('\n=== ⑧ 被跳过/需手动处理的 tip 记进 followedUpdateUrls（不无限重试） ===')
+  //   v1.14 口径：域名陌生但内容身份不符 → 写 manualReason + 记进 followedUpdateUrls
+  //   （已作出结论，不需要每轮重试）。真正的「拉取失败」才不记，下轮重试。
   // ==========================================================================
   {
-    const { Hunter: H } = loadHunterWithFakeNet(WITH_SCRIPT)
+    const { Hunter: H } = loadHunterWithFakeNet(WITH_SCRIPT_NAMED('完全不相干的玩意儿', '9.9.9'))
     const h = mkHunter(H, {
       e: mkEntry('e', ['music-api.gdstudio.xyz'], [
         { url: 'https://evil.attacker.tld/payload.js', msg: '坏' }
@@ -330,9 +352,11 @@ async function main () {
     })
     await h._followUpdateTips({})
     const e = h.store.db.sources.e
-    ok('被跳过的 tip 没被记成「已跟进」',
-      !Array.isArray(e.followedUpdateUrls) || e.followedUpdateUrls.length === 0,
+    ok('身份不符的 tip 被记成「已处理」',
+      Array.isArray(e.followedUpdateUrls) && e.followedUpdateUrls.length === 1,
       JSON.stringify(e.followedUpdateUrls))
+    ok('并写明需手动处理原因', !!(e.updateTips[0] || {}).manualReason,
+      JSON.stringify(e.updateTips))
     cleanup(h)
   }
 

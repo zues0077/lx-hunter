@@ -51,6 +51,8 @@ const api = {
   sourcesTrustObf: (id, trust) => ipcRenderer.invoke('sources:trustObf', { id, trust }),
   // v1.15 P2：用户自定义标签（单点写 userTag，不动名字/版本）
   sourcesSetUserTag: (id, tag) => ipcRenderer.invoke('sources:setUserTag', { id, tag }),
+  // v1.15.1：单条「保留」开关（只守自动删除）
+  sourcesSetKeep: (id, keep) => ipcRenderer.invoke('sources:setKeep', { id, keep }),
   // 隔离区试跑（v1.13.12）：只实测、不信任。confirmBlock 用于 block 档二次确认。
   sourcesProbeQuarantined: (id, confirmBlock) => ipcRenderer.invoke('sources:probeQuarantined', { id, confirmBlock: !!confirmBlock }),
   // v1.15 配额可见

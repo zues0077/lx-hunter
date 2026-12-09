@@ -224,6 +224,16 @@ console.log('--- ⑥ provider：自定义中转站 / 自定义请求头 / 三态
   ok(r3.ok === false && /JSON/.test(r3.error), '非 JSON 静默降级')
   const r4 = await aiProvider.chat(p, 'ping', { fetchImpl: async () => { const e = new Error('abort'); e.name = 'AbortError'; throw e } })
   ok(r4.ok === false && /超时/.test(r4.error), '超时静默降级且不抛')
+  // undici 把真实网络原因放在 e.cause，外层 message 只有 "fetch failed"。
+  // 只显示外层的话，用户分不清是 DNS 挂了、证书不对还是端口不通（v1.15.1）。
+  const r5 = await aiProvider.chat(p, 'ping', {
+    fetchImpl: async () => {
+      const e = new TypeError('fetch failed')
+      e.cause = Object.assign(new Error('getaddrinfo ENOTFOUND host'), { code: 'ENOTFOUND' })
+      throw e
+    }
+  })
+  ok(r5.ok === false && /ENOTFOUND/.test(r5.error), '网络层失败带出 e.cause 的真实原因（不再只有 fetch failed）')
 
   const s = tmpStore()
   const a = new AIReview(s)

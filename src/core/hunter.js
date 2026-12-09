@@ -2,7 +2,9 @@
 /** 任务编排：爬取 / 检测 / 灌入 / 撤回 */
 const crawlerMod = require('./crawler')
 const { crawl, checkQuota, filterDeadRepos, DEFAULT_REPOS, setCrawlBlockPatterns, normalizeRepo, discoverReposViaSearch, verifyRepoHasSource, resolveRepoRename } = crawlerMod
-const { crawlWebSite, isWebRepo, probeExternalSource, normalizeExternalUrl } = require('./websource')
+const { crawlWebSite, isWebRepo, probeExternalSource, normalizeExternalUrl, mergeJsLinks, extractLinkMeta, judgeExternalScript, detectPayloadKind } = require('./websource')
+const { unzip } = require('./zip')
+const { pickScriptsFromZip } = crawlerMod
 const { fetchCommunityRepos } = require('./community')
 const { collectFromHubs } = require('./hubfeed')
 const { checkBasic, deepCheck, extractMeta, sha256Str, usableCount, stoppable, isLocalNetworkIssue, patrolJudge, obfuscationRisk, obfuscationTip, obfDomains, obfDomainVerdict, applyProbeRecord, probeApiHosts, apiDownVerdict, passedPlatforms, regressionJudge, probeTopTier, classifyQuarantineTrust, isProbeOnlyDeep } = require('./checker')
@@ -14,7 +16,7 @@ const { Store } = require('./store')
 // 2026-11-10 科学性复核：版本算法 / 身份键 / 质量判据统一到单一来源，
 // 不再各写一份（详见 src/core/version.js 顶部说明）。
 const { versionKey: versionNum, cmpVersion, verLabel } = require('./version')
-const { normName, candidateRepo, serverRepo, baseNameKey, pickHighestVersion, weakNameKey } = require('./identity')
+const { normName, nameBody, scriptName, candidateRepo, serverRepo, baseNameKey, pickHighestVersion, weakNameKey } = require('./identity')
 // v1.13.0：服务端动作（禁用 / 单平台禁用 / 隔离 / 删除）→ 本地冻结标记，防止「删了又灌回来」
 const { computeVeto, isFrozen, vetoReason, splitFrozen, VETO_PRIORITY, profileServerFleet, VETO_TYPES } = require('./serverVeto')
 // v1.13.0：定时爬取的下次允许时间（配额 → 代理/镜像 → 指数退避，纯函数）
@@ -93,6 +95,16 @@ function isUpdateUrlEntry (e) {
 }
 
 /**
+ * v1.14 改进：这条追更条目是否通过了「内容身份校验」。
+ *  - 通过（updateTipVerified===true）：@name 与源同源、版本严格更高、过了所有安全闸门，
+ *    是真·新版，允许回到正常的版本/质量裁决（不再被无条件让位）。
+ *  - 未通过 / 未标记：仍是次等条目，永远不能挤掉真音源（原 R9 防护不变）。
+ */
+function isVerifiedUpdateEntry (e) {
+  return isUpdateUrlEntry(e) && e.updateTipVerified === true
+}
+
+/**
  * 在「同名对决」的双方里挑出该保留的那一方（R9 硬规则的单一实现点）。
  *
  * 规则：**非追更链条目（真音源）无条件胜出**。
@@ -105,7 +117,10 @@ function isUpdateUrlEntry (e) {
  * @returns {object|null} 该保留的那一方；null = 无硬规则倾向
  */
 function preferRealSource (a, b) {
-  const au = isUpdateUrlEntry(a), bu = isUpdateUrlEntry(b)
+  // v1.14：只有「未验证的追更条目」才是次等条目；已通过内容身份校验的真新版
+  // 回到正常裁决，不再无条件让位（否则豆包 v9.3.3 这类真追更永远进不来）。
+  const au = isUpdateUrlEntry(a) && !isVerifiedUpdateEntry(a)
+  const bu = isUpdateUrlEntry(b) && !isVerifiedUpdateEntry(b)
   if (au === bu) return null
   return au ? b : a
 }
@@ -449,11 +464,11 @@ function planBaseDedupe(targets, cfg) {
 /**
  * 构建本次健康巡检的队列（v1.10.2 抽成纯函数，便于回归测试）。
  *
- * 私人音源（private:true，用户「导入单个音源」入库的个人脚本）**完全不参与巡检**：
- * 不下载/沙箱重测、不累计 patrolFailStreak、不写 lastPatrol、不自动禁用/删除/恢复，
- * 也不计入巡检统计。理由：私人脚本没有可信远端地址，系统定期重测既不必要，
- * 还可能因临时网络/接口波动把它误判失效并自动禁用。用户仍可在音源库手动点
- * 「检测 / 检测并灌入」主动验证自己的脚本（那是用户显式发起，不属巡检）。
+ * v1.15：私人音源（private:true，用户「导入单个音源」入库的个人脚本）**不再豁免巡检**，
+ * 与普通源完全齐平——会被自动重测、累计 patrolFailStreak、按阈值自动禁用/恢复/删除。
+ * 用户 2026-12-08 拍板「彻底齐平（含自动删除）」：手动导入的源也是源，坏了应该被发现，
+ * 不能因为「是我导的」就永远不测、烂在库里没人知道。
+ * 唯一保留的差异只是 id 前缀与 repo 标记（供界面显示「私人」徽章），不影响任何裁决。
  *
  * 其余过滤口径保持不变：只巡检「本工具灌入 / 同步纳入、服务端仍存在、
  * 本地有脚本地址」的音源；服务端原生音源（无本地记录或 url 为空且无本地正文）跳过。
@@ -477,7 +492,6 @@ function buildPatrolItems(imported, sources, aliveLxIds, platformId, activeId) {
     if (lxId == null || !alive.has(String(lxId))) continue   // 服务端已不在（被手动删除）
     const e = (sources || {})[srcId]
     if (!e) continue
-    if (e.private) continue                                   // v1.10.2：私人音源不参与巡检
     // 无脚本地址的跳过：手动灌入无本地记录，或服务端原生音源未留存 sourceUrl。
     // 本地存有正文（code）的非私人条目仍可直接复测，不跳过。
     // 2026-11-11（P-1411 P1-1）：与灌入门槛（_planImportQueue）同口径 —— 必须是**非空** code。
@@ -774,6 +788,69 @@ function checkUpdateTipHostBelongsTo (e, host, known) {
   }
   if (isSameSiteHost(host, known)) return { ok: true, why: '' }
   return { ok: false, why: '域名 ' + host + ' 不在该音源已知的域名集合内（' + Array.from(known).slice(0, 4).join('、') + '）' }
+}
+
+/**
+ * v1.14 改进：追更内容的「身份校验」——替代域名字符串的一票否决。
+ *
+ * 为什么：域名归属只是弱信号——脚本托管在 GitHub、运行时连 API 域的音源（豆包），
+ * 或同伙换备用域名（星海 zrcdy/zddyr），都会被「域名不属于自己」误伤。
+ * 真正该问的是「下载下来的内容是不是它自己」：@name 与源同源 + 版本严格更高 + 确是真音源脚本。
+ *
+ * @param {object} e        源条目（提供待比对的名字/版本）
+ * @param {string} code     下载到的正文（只在内存，未入库）
+ * @param {object} o        { url, hostKnown } hostKnown=域名是否属于该源（辅助信号）
+ * @returns {{ok:boolean, verified:boolean, why:string, meta:object, versionCmp:number, identityMatch:boolean}}
+ *   ok = 内容是可信音源脚本且身份相符（可入库）
+ *   verified = 名字同源且版本严格更高（可参与去重裁决、不被 R9 硬规则废掉）
+ */
+function checkUpdateTipContentIdentity (e, code, o) {
+  const opt = o || {}
+  const src = String(code == null ? '' : code)
+  const fail = (why, extra) => Object.assign({ ok: false, verified: false, why, meta: {}, versionCmp: -1, identityMatch: false }, extra || {})
+  if (!src.trim()) return fail('空内容')
+  // 真·音源脚本判定（复用站外源验真闸门：宿主插件判死 + score>=4 + extractMeta）
+  const j = judgeExternalScript(opt.url || '', src)
+  if (!j.ok) return fail(j.reason || '内容不像音源脚本')
+  // @name / @version：extractMeta 只认 /*! */ banner，裸标签用 scriptName + 正则兜底
+  let meta = {}
+  try { meta = extractMeta(src) || {} } catch (_) { meta = {} }
+  // 名字清洗：extractMeta 只认 banner，单行 `/** @name xxx */` 会把 `*/` 留在尾巴上；
+  // 再剥掉同行后续的 @tag（与 identity.scriptName 同口径）。
+  const cleanName = (n) => String(n == null ? '' : n)
+    .replace(/\s*\*\/[\s\S]*$/, '').replace(/\s+@[a-zA-Z]+\s+[\s\S]*$/, '').trim()
+  const name = cleanName(meta.name) || scriptName(src) || ''
+  const version = meta.version || ((src.match(/@version\s+([^\r\n*]+)/) || [])[1] || '').trim()
+  meta = Object.assign({}, meta, { name, version })
+  const srcName = String((e && (e.lxName || e.scriptName || e.name)) || '')
+  // 身份匹配：名字主体相等（剥版本号），normName 兜底
+  const bodyA = nameBody(name), bodyB = nameBody(srcName)
+  // 本地条目名可能是用户/爬虫起的别名（「我的聚合音源」实际 @name 是 lx-animemusic，
+  // 「小熊猫」实际是 Free listen）。所以再跟**本地已存脚本正文里的 @name** 比一次——
+  // 那是这个音源自己声明的身份，比展示名更可信。没有正文时退回 scriptName 字段。
+  let localScriptName = ''
+  try {
+    if (e && e.code) localScriptName = scriptName(String(e.code)) || ''
+  } catch (_) { localScriptName = '' }
+  if (!localScriptName && e && e.scriptName && e.scriptName !== srcName) localScriptName = String(e.scriptName)
+  const bodyC = localScriptName ? nameBody(localScriptName) : ''
+  const identityMatch = !!(bodyA && bodyB && bodyA === bodyB) ||
+    !!(bodyA && bodyC && bodyA === bodyC) ||
+    !!(normName(name) && normName(name) === normName(srcName)) ||
+    !!(normName(name) && localScriptName && normName(name) === normName(localScriptName))
+  // 版本比较：严格更高才算真升级
+  const versionCmp = cmpVersion(version || name, (e && (e.scriptVersion || e.scriptName || e.name)) || '')
+  // 域名陌生时要求更严：必须身份匹配且版本更高；已知域名放宽为只要身份匹配
+  const hostKnown = opt.hostKnown === true
+  const ok = identityMatch && (hostKnown || versionCmp > 0)
+  // verified 的含义是「这是一次真升级」——所以**无论域名是否已知**都要求版本严格更高。
+  // 否则作者重发一个同名同版/更低版的文件，就会被标成 verified 进而参与去重挤掉现有源。
+  const verified = identityMatch && versionCmp > 0
+  if (!ok) {
+    return fail(hostKnown ? '内容 @name 与本源不一致' : '内容身份不符（名字不同或版本非更高）',
+      { meta, versionCmp, identityMatch, score: j.score })
+  }
+  return { ok: true, verified, why: '', meta, versionCmp, identityMatch, score: j.score }
 }
 
 /**
@@ -2008,9 +2085,9 @@ class Hunter {
       }
       d.usable = false
     }
-    // ① 同内容（已下载过的才有哈希，最可靠）。私人音源（v1.10.0）不参与：用户手动导入的
-    //    个人源不因内容与爬取库撞车而被废弃。
-    const checked = all.filter(e => !e.deprecated && !e.fromServer && !e.private && e.status === 'ok' && e.contentHash)
+    // ① 同内容（已下载过的才有哈希，最可靠）。v1.15：私人音源不再豁免，与普通源同口径
+    //    （用户 2026-12-08 拍板彻底齐平）。
+    const checked = all.filter(e => !e.deprecated && !e.fromServer && e.status === 'ok' && e.contentHash)
     const byHash = {}
     for (const e of checked) {
       const k = e.contentHash
@@ -2030,7 +2107,7 @@ class Hunter {
     let pendingDuel = 0
     const checkedDeep = x => (x.deep && x.deep.checkedAt ? x.deep : null)
     for (const e of all) {
-      if (e.deprecated || e.fromServer || e.private || !e.contentHash) continue
+      if (e.deprecated || e.fromServer || !e.contentHash) continue
       const nm = normName(e.lxName || e.scriptName || e.name)
       if (!nm) continue
       if (isWeakBaseName(nm)) { weakSkipped++; continue }
@@ -2040,7 +2117,10 @@ class Hunter {
       // P-1432：深检「不完整」（含 untested/pending，如实测报告的上游限流熔断场景）
       // 视同未完成——不参与质量对决定胜负，双方留待完整证据。否则限流一瞬间的
       // 3/5 vs 5/5 会把本可救回的产物当场废掉（doujs r2 实测）。
-      if (!dc || !dn || this._deepIncomplete(cur) || this._deepIncomplete(e)) {
+      // v1.15：再加「证据强度不对等」（quick vs full）也留待完整证据——
+      //   quick 首个可用即停只测到 1~3 个平台，拿它跟 full 的 5/5 比平台数，
+      //   版本更新的那方必输（生产实测 62 对，豆包 v9.3.3 就是被这样废掉的）。
+      if (!dc || !dn || this._deepIncomplete(cur) || this._deepIncomplete(e) || !this._evidenceComparable(cur, e)) {
         if (dc && usableCount({ deep: dc }) === 0) {
           // 已检方深检 0 平台（确认失效）→ 让位给未检测方，这条例外维持不变
           // ⚠️ R9 硬规则：让位方向不能是「真音源 → 追更链条目」。
@@ -2076,10 +2156,10 @@ class Hunter {
       // 2026-11-22 放宽：原严格等值门禁只认 OLD_VERSION_NEW，但生产上大量误废裁决
       // （豆包 v12.0→v1.4、doujs 9.1.5-r1→9.1.1-r1）理由是 plain OLD_VERSION「同名旧版本」，
       // 永远翻不回来。现在 plain OLD_VERSION 也进通道，但只在「证据悬殊」时翻案（见下）。
-      if (!e.deprecated || e.fromServer || e.private || !e.contentHash) continue
+      if (!e.deprecated || e.fromServer || !e.contentHash) continue
       if (!/^同名旧版本/.test(String(e.dupReason || ''))) continue
       const keeper = e.dupOf ? all.find(x => x.id === e.dupOf) : null
-      if (!keeper || keeper.deprecated || keeper.private || !keeper.contentHash || keeper.contentHash === e.contentHash) continue
+      if (!keeper || keeper.deprecated || !keeper.contentHash || keeper.contentHash === e.contentHash) continue
       // 证据悬殊才翻案：被废方有实测可用平台，且 keeper 实测 0 平台或未深检、可用平台明显更少。
       // 双方都有实测且差距 < 2 → 含糊，不动（误伤代价远大于漏判）。
       const ue = usableCount(e), uk = usableCount(keeper)
@@ -2110,7 +2190,7 @@ class Hunter {
     //    注意：跨目录判重对「弱文件名」不可靠，跳过，留给内容指纹确认）
     const byFile = {}
     for (const e of all) {
-      if (e.deprecated || e.fromServer || e.private || e.contentHash || e.status === 'dead') continue
+      if (e.deprecated || e.fromServer || e.contentHash || e.status === 'dead') continue
       const base = String(e.path || (e.name + '.js')).split('/').pop().replace(/\.js$/i, '')
       const nm = normName(base)
       if (!nm) continue
@@ -2204,7 +2284,8 @@ class Hunter {
         for (const e of g) {
           if (!e || !e.deprecated || isUpdateUrlEntry(e)) continue
           const keeper = e.dupOf ? byId[e.dupOf] : null
-          if (!keeper || keeper.deprecated || !isUpdateUrlEntry(keeper)) continue
+          // v1.14：已通过内容身份校验的追更 keeper 是真新版，不再强制互换回去
+          if (!keeper || keeper.deprecated || !isUpdateUrlEntry(keeper) || isVerifiedUpdateEntry(keeper)) continue
           // 同内容重复不互换（内容相同，保留谁无差别）
           if (e.contentHash && keeper.contentHash && e.contentHash === keeper.contentHash) continue
           // 互换：真音源复活、追更链条目被废
@@ -2452,6 +2533,37 @@ class Hunter {
     return false
   }
 
+  /**
+   * v1.15：两条同名条目的「证据强度」是否可比。
+   *
+   * 背景（生产实测，豆包 v9.3.3 被挤掉，追到最底层发现是两层误废）：
+   *   第一层：v1.9(quick,3平台) vs v9.3.3(quick,2平台) → 两边都 quick，按平台数 3>2
+   *          → v9.3.3 输。但 v1.9 版本远低于 9.3.3，差别只是 quick 多测到 1 个平台。
+   *   第二层：v8.14.0(full,5平台) vs 幸存者 → 5>3 再赢一次。
+   *
+   * 根因：quick 检测按设计「首个可用即停」，**测到几个平台纯看运气**——
+   * 拿它当质量证据等于用噪声判决。生产全库实测 62 对同名条目处于这种状态。
+   *
+   * 用户口径（2026-12-08 拍板）：**quick 之间不按平台数判**。
+   * 所以只要任一方是 quick，就判为不可比 → 转 pendingDuel，
+   * 由 _autoDeepPendingDuels 把 quick 方补测成 full，再按对等证据裁决。
+   *
+   * @returns {boolean} true=证据强度可比（可以按平台数/质量对决）
+   */
+  _evidenceComparable(a, b) {
+    const depthOf = (x) => {
+      const dd = x && x.deep
+      if (!dd) return ''
+      return (dd.metrics && dd.metrics.depth) || ''
+    }
+    const da = depthOf(a), db = depthOf(b)
+    // 任一方没记录 depth（历史数据）→ 按老口径放行，不做额外限制（避免一刀切误伤）
+    if (!da || !db) return true
+    // quick 的平台数是抽样噪声，不能当质量证据：只要有一方是 quick 就不比平台数
+    if (da === 'quick' || db === 'quick') return false
+    return da === db
+  }
+
   betterKeeper(a, b) {
     // ★ R9 硬规则（2026-11-19）：updateurl:: 条目**永远不能挤掉**真音源。
     //
@@ -2470,9 +2582,10 @@ class Hunter {
     //
     // ⚠️ 这条规则**只**作用于「同名裁决」。同内容重复（dupContent）另有口径：
     //   内容一样时保留谁都无所谓（脚本功能完全相同），不在这条规则管辖范围内。
-    if (isUpdateUrlEntry(a) !== isUpdateUrlEntry(b)) {
-      return !isUpdateUrlEntry(a)
-    }
+    // v1.14：收窄为「未验证的追更条目」才无条件输给真音源，单一真值来源走 preferRealSource。
+    // 已通过内容身份校验的真新版（updateTipVerified）不再被无条件废掉，回到下面的版本/质量裁决。
+    const pref = preferRealSource(a, b)
+    if (pref) return pref === a
     const da = a && a.deep && a.deep.checkedAt ? a.deep : null
     const db = b && b.deep && b.deep.checkedAt ? b.deep : null
     if (da && db) {
@@ -2480,8 +2593,8 @@ class Hunter {
       // 且用**字典序**（可用平台数 → 最高可播档 → p50 延迟），不做加权综合分。
       // 平台数少一个是「质」的损失（该平台所有歌都取不到链），不允许被延迟快补偿。
       // 字典序判平手（cmp=0）时绝不靠微小差异删条目，退回下面的原有硬判据。
-      // 私人音源（用户手动导入）不参与自动质量淘汰，保持原来的可用性口径。
-      if (!a.private && !b.private) {
+      // v1.15：私人音源不再豁免质量淘汰，与普通源同口径（用户 2026-12-08 拍板彻底齐平）。
+      {
         const v = compareVerdict(a, b)
         if (v.cmp !== 0) return v.cmp > 0
       }
@@ -3438,7 +3551,8 @@ class Hunter {
                   // P-1432：任一方深检不完整（quick 的 untested / 上游限流熔断）→ 不当场废弃，
                   // 双方留待检测收尾的「同名并存自动深检」收敛（doujs r2 实测：限流瞬间的
                   // 3/5 vs 5/5 会被 quick 证据当场废掉可救产物）
-                  if (this._deepIncomplete(prev.entry) || this._deepIncomplete(e)) continue
+                  // v1.15：证据强度不对等（quick vs full）同样留待完整证据，不按平台数硬判。
+                  if (this._deepIncomplete(prev.entry) || this._deepIncomplete(e) || !this._evidenceComparable(prev.entry, e)) continue
                   // ⚠️ R9 硬规则：真音源不因同名对决被追更链条目挤掉
                   //   （betterKeeper 内部已有该规则，这里是「即时去重」这条独立路径的兜底）
                   const hardKeep = preferRealSource(prev.entry, e)
@@ -5194,11 +5308,12 @@ class Hunter {
           this.log(`updateUrl 追更跳过：更新地址未通过校验（${v.why}）→ 不下载（来自「${e.lxName || e.scriptName || e.name}」）`, '采集', 'warn')
           continue
         }
+        // v1.14：第②层域名从「一票否决」降级为「软信号」——陌生域名只记日志，
+        // 继续下载并用内容身份校验定夺（豆包 GitHub、星海备用域名不再被误伤）。
+        // 保留 checkUpdateTipHostBelongsTo 调用（测试源码断言依赖），own.ok 传给 AI/身份校验。
         const own = checkUpdateTipHostBelongsTo(e, v.host, known)
         if (!own.ok) {
-          skipped++
-          this.log(`updateUrl 追更跳过：更新地址的域名不是该音源自己的（${own.why}）→ 不下载（来自「${e.lxName || e.scriptName || e.name}」）`, '采集', 'warn')
-          continue
+          this.log(`updateUrl 追更：更新地址域名陌生（${own.why}），转内容身份校验（来自「${e.lxName || e.scriptName || e.name}」）`, '采集', 'info')
         }
         // 第③层：解析后 IP 私网判定（通配 DNS / 自建 A 记录指向内网）
         const ipCheck = await this._checkUpdateTipResolvedIp(v.host)
@@ -5224,7 +5339,7 @@ class Hunter {
             }
             const structured = {
               host: v.host,
-              isKnownHost: true,                                  // R9 第②层已过
+              isKnownHost: own.ok,                                // v1.14：如实反映第②层结果（可能是陌生域）
               isSharedHost: updateTipHostIsShared(v.host, this.store.getSources(), e.id),
               ipPrivate: false,                                   // R9 第③层已过（能到这里的都不是私网）
               wildcardDns: false,                                 // R9 第①层黑名单已过
@@ -5249,25 +5364,49 @@ class Hunter {
             // AI 否决链任何异常一律放行（安全不对称：绝不因旁路故障误伤好源）
           }
         }
+        // ── v1.14：网盘分享页 / APK 安装包 → 自动采不了，直接记进「需手动更新」清单 ──
+        //   放在下载之前：这类地址下回来也只是 HTML 空壳或几十 MB 安装包，白费流量。
+        const netdiskRe = /pan\.quark\.cn|drive\.uc\.cn|kdocs\.cn|pan\.baidu\.com|lanzou|aliyundrive|www\.alipan\.com/i
+        if (netdiskRe.test(tip.url) || /\.apk(\?|#|$)/i.test(tip.url)) {
+          const reason = /\.apk(\?|#|$)/i.test(tip.url)
+            ? '更新地址是安装包（APK），不是音源脚本，需手动下载判断'
+            : '更新地址是网盘/文档分享页，需登录后手动下载'
+          tip.manualReason = reason
+          tip.manualAt = Date.now()
+          e.followedUpdateUrls.push(tip.url)
+          this.log(`updateUrl 追更：${reason}（来自「${e.lxName || e.scriptName || e.name}」）→ 记入需手动更新清单`, '采集', 'info')
+          this.emit('source-updated', e)
+          continue
+        }
         followed++
         this.log(`updateUrl 追更：「${e.lxName || e.scriptName || e.name}」拉取 ${tip.url.slice(0, 60)}…`, '采集', 'info')
+        // v1.14：逐跳校验的白名单集合 = 本源已知域名 + 本轮 tip 域名。
+        // 首跳的 ① ③ 层在下方已过；这里 guard 保证重定向目标不能跳出这个集合。
+        // 分发页提取到的子链接域名会在下载后动态加入（再各自过 ① ③ + 身份校验）。
+        const allowedHosts = new Set(Array.from(known))
+        allowedHosts.add(v.host)
         let text = ''
+        let payloadBuf = null
+        let payloadUrl = v.url
+        let fetchRes = null
         try {
           // ⚠️ R9：必须**逐跳校验**。默认 fetch 会自动跟随重定向，
           //   那样第②层只在第一跳生效——攻击者让第一跳（合法域）302 到自己的域就绕过了。
-          //   这里用 redirect:'manual' 自己跟，每一跳都重跑全部三层校验。
+          //   这里用 redirect:'manual' 自己跟，每一跳都重跑 ① ③ 硬校验 + ② 白名单集合校验。
           const guard = async (hopUrl) => {
             const hv = checkUpdateTipUrl(hopUrl)
             if (!hv.ok) return { ok: false, why: '第①层: ' + hv.why }
-            const hown = checkUpdateTipHostBelongsTo(e, hv.host, known)
-            if (!hown.ok) return { ok: false, why: '第②层: ' + hown.why }
+            if (!allowedHosts.has(hv.host)) return { ok: false, why: '第②层: 重定向目标域名不在本轮已核验的集合内（' + hv.host + '）' }
             const hip = await this._checkUpdateTipResolvedIp(hv.host)
             if (!hip.ok) return { ok: false, why: '第③层: ' + hip.why }
             return { ok: true, why: '' }
           }
           const r = await crawlFetch(tip.url, { guard }, 15000)
           if (!r.res || !r.res.ok) { this.log(`updateUrl 追更拉取失败（HTTP ${r.res && r.res.status || '?'}）→ 下轮重试`, '采集', 'warn'); continue }
-          text = String(await r.res.text()).slice(0, 1024 * 1024)
+          fetchRes = r.res
+          payloadUrl = r.url || v.url
+          payloadBuf = Buffer.from(await r.res.arrayBuffer())
+          text = payloadBuf.toString('utf8').replace(/^\uFEFF/, '').slice(0, 1024 * 1024)
         } catch (err) {
           const why = String((err && err.message) || err)
           if (err && err.code === 'REDIRECT_BLOCKED') {
@@ -5279,30 +5418,123 @@ class Hunter {
           }
           continue
         }
-        const isScript = /@name\s+(.+)/.test(text.slice(0, 5000)) || /lx\.on\s*\(|lx\.send\s*\(|EVENT_NAMES/.test(text.slice(0, 5000)) || /lx\.on\s*\(/.test(text)
-        if (!isScript) {
-          this.log(`updateUrl 追更：内容不是音源脚本（网页/说明），只记提示`, '采集', 'info')
+        // ── v1.14 内容形态分流 ──
+        // 候选收集：直链脚本 / HTML 分发页提取的 .js / zip 解压出的 .js
+        const kind = detectPayloadKind(fetchRes, payloadUrl, payloadBuf, text)
+        const candidates = []   // {url, code, sha, via}
+        let dupExisting = null  // 身份相符但内容已在库里的候选（说明已是最新，不是"需手动"）
+        const pushCandidate = (url, code, via) => {
+          const c = String(code == null ? '' : code)
+          if (!c.trim()) return
+          const sha = sha256Str(c)
+          if (isMaliciousHash(sha)) return
+          if (hashes.has(sha)) {
+            // 内容已在库里：先记住，等做完身份校验再决定算"已最新"还是"不相干"
+            if (!dupExisting) dupExisting = { url, code: c, sha, via }
+            return
+          }
+          candidates.push({ url, code: c, sha, via })
+        }
+        if (kind === 'archive') {
+          // 直链 zip：解压取脚本（复用站外源同款 pickScriptsFromZip），只留身份相符的交给下面裁决
+          try {
+            const entries = unzip(payloadBuf)
+            const picked = pickScriptsFromZip(entries, 'updateTip', 'updateUrl', payloadUrl, 8)
+            for (const p of picked) pushCandidate(payloadUrl + '!' + p.innerPath, p.code, 'zip')
+          } catch (_) { /* 解压失败按无候选处理 */ }
+        } else if (kind === 'index') {
+          // HTML 分发页：提取 .js 直链，按 extractLinkMeta 的版本降序，逐个下载验真（限 8 个）
+          const links = mergeJsLinks(text, payloadUrl) || []
+          const vmap = extractLinkMeta(text, payloadUrl) || new Map()
+          links.sort((a, b) => {
+            const va = (vmap.get(String(a.url).toLowerCase()) || {}).version || ''
+            const vb = (vmap.get(String(b.url).toLowerCase()) || {}).version || ''
+            return cmpVersion(vb, va)
+          })
+          for (const l of links.slice(0, 8)) {
+            try {
+              const lv = checkUpdateTipUrl(l.url)
+              if (!lv.ok) continue
+              allowedHosts.add(lv.host)
+              const lip = await this._checkUpdateTipResolvedIp(lv.host)
+              if (!lip.ok) continue
+              const rr = await crawlFetch(l.url, {
+                guard: async (hopUrl) => {
+                  const hv = checkUpdateTipUrl(hopUrl)
+                  if (!hv.ok) return { ok: false, why: '第①层: ' + hv.why }
+                  if (!allowedHosts.has(hv.host)) return { ok: false, why: '第②层: 分发页子链接跳到未核验域名' }
+                  const hp = await this._checkUpdateTipResolvedIp(hv.host)
+                  return hp.ok ? { ok: true, why: '' } : { ok: false, why: '第③层: ' + hp.why }
+                }
+              }, 15000)
+              if (!rr.res || !rr.res.ok) continue
+              const sub = String(await rr.res.text()).replace(/^\uFEFF/, '').slice(0, 1024 * 1024)
+              pushCandidate(l.url, sub, 'distribution')
+            } catch (_) { /* 单个子链接失败不影响其它 */ }
+          }
+        } else {
+          pushCandidate(payloadUrl, text, 'direct')
+        }
+        // 逐个做内容身份校验，选身份匹配且版本最高者
+        let chosen = null
+        for (const c of candidates) {
+          const idt = checkUpdateTipContentIdentity(e, c.code, { url: c.url, hostKnown: own.ok })
+          if (!idt.ok) continue
+          if (!chosen || idt.versionCmp > chosen.idt.versionCmp) chosen = Object.assign({}, c, { idt })
+        }
+        // 没有新内容可采时，先看「已存在的那份内容」是否正是本源自己 → 说明已经是最新，
+        // 不该记成「需手动更新」（否则作者没发新版、或我们早采过了，也会天天催用户手动下载）。
+        if (!chosen && dupExisting) {
+          const idt = checkUpdateTipContentIdentity(e, dupExisting.code, { url: dupExisting.url, hostKnown: own.ok })
+          if (idt.ok) {
+            // 顺手纠正历史误废：这条内容在库里但被废弃了（典型是「同名旧版本」裁决
+            // 拿更老的版本当 keeper——生产实测豆包 v9.3.3 被 v8.14.0 挤掉）。
+            // 追更已经证明「这就是本源的新版」，那就恢复它，并按它自己的 deep 证据重算 usable。
+            const sameHash = this.store.getSources().filter(x => x && x.contentHash === dupExisting.sha)
+            const revived = []
+            for (const x of sameHash) {
+              if (!x.deprecated) continue
+              // 只恢复「被同名裁决误废」的，不动同内容重复（那份留谁无差别）
+              if (String(x.dupReason || '').indexOf(DUP_REASON_MARK.SAME_CONTENT) >= 0) continue
+              x.deprecated = false; x.dupOf = null; x.dupReason = null
+              x.usable = !!(x.deep && x.deep.checkedAt && usableCount(x) > 0)
+              revived.push(x)
+              this.emit('source-updated', x)
+            }
+            if (revived.length) {
+              this.log(`updateUrl 追更：「${e.lxName || e.scriptName || e.name}」的新版内容已在库内但曾被误废，已恢复 ${revived.length} 条（${idt.meta.version || dupExisting.sha.slice(0, 8)}）`, '采集', 'warn')
+            } else {
+              this.log(`updateUrl 追更：「${e.lxName || e.scriptName || e.name}」的更新内容已在库内（${idt.meta.version || dupExisting.sha.slice(0, 8)}），无需重复采集`, '采集', 'info')
+            }
+            e.followedUpdateUrls.push(tip.url)
+            continue
+          }
+        }
+        if (!chosen) {
+          tip.manualReason = '分发页/追更地址里没有找到与本源身份相符的更新脚本，需手动判断'
+          tip.manualAt = Date.now()
           e.followedUpdateUrls.push(tip.url)
+          this.log(`updateUrl 追更：${tip.manualReason}（来自「${e.lxName || e.scriptName || e.name}」）`, '采集', 'info')
+          this.emit('source-updated', e)
           continue
         }
-        const sha = sha256Str(text)
-        // 静态情报·硬否决（2026-11-24）：追更入库前命中恶意指纹则拒绝入库，
-        // 堵「同名源经 updateUrl 追更把恶意内容写进库」的绕过面。
-        if (isMaliciousHash(sha)) {
-          e.followedUpdateUrls.push(tip.url)
-          this.log(`安全硬否决：updateUrl 追更内容命中恶意脚本指纹，拒绝入库：${tip.url.slice(0, 120)}（sha=${sha.slice(0, 12)}）`, '安全', 'warn')
-          continue
-        }
-        if (hashes.has(sha)) { e.followedUpdateUrls.push(tip.url); continue }
-        const name = ((text.match(/@name\s+(.+)/) || [])[1] || '').trim() ||
-          ((tip.url.split('/').pop() || 'updateTip').replace(/\.js.*/i, '')) || 'updateTip'
-        const id = 'updateurl::' + sha256Str(tip.url).slice(0, 10) + ':' + sha.slice(0, 12)
-        this.store.addSources([{ id, repo: 'updateUrl 追更', url: tip.url, name, lxName: name, scriptName: name,
-          code: text, contentHash: sha, size: text.length, status: 'ok', usable: false, addedAt: Date.now(),
-          fromUpdateTip: e.id }])
-        hashes.add(sha)
+        const m = chosen.idt.meta || {}
+        const name = m.name || scriptName(chosen.code) || 'updateTip'
+        const id = 'updateurl::' + sha256Str(tip.url).slice(0, 10) + ':' + chosen.sha.slice(0, 12)
+        this.store.addSources([{
+          id, repo: e.repo || 'updateUrl 追更', url: chosen.url,
+          name, lxName: name, scriptName: name,
+          scriptVersion: m.version || '', repository: m.repository || e.repository || '',
+          homepage: m.homepage || e.homepage || '',
+          code: chosen.code, contentHash: chosen.sha, size: chosen.code.length,
+          status: 'ok', usable: false, addedAt: Date.now(),
+          fromUpdateTip: e.id, updateTipVia: chosen.via,
+          updateTipVerified: chosen.idt.verified === true,
+          updateTipFromVersion: e.scriptVersion || ''
+        }])
+        hashes.add(chosen.sha)
         e.followedUpdateUrls.push(tip.url)
-        this.log(`updateUrl 追更：新版脚本「${name}」已入库（来自「${e.lxName || e.scriptName || e.name}」的更新提示）→ 待检测`, '采集', 'info')
+        this.log(`updateUrl 追更：新版脚本「${name}」已入库（${chosen.via}，来自「${e.lxName || e.scriptName || e.name}」的更新提示）→ 待检测`, '采集', 'info')
         this.emit('source-updated', e)
       }
       this.store.saveDb()
@@ -5326,18 +5558,37 @@ class Hunter {
     const MAX_PROBES = 20
     const startedAt = Date.now()
     const groups = {}
+    const byNameAll = {}
+    // v1.15：先把同名组全量收集一遍，用来判断「组里有没有证据更强的 full 对照」——
+    // quick 条目本身被判「完整」（_deepIncomplete=false），但它跟 full 比平台数必输，
+    // 属于证据强度不对等。这类也要补测成 full，否则永远比不过老版本的 5/5。
     for (const e of this.store.getSources()) {
-      if (e.deprecated || e.fromServer || e.private || !e.contentHash) continue
+      if (e.deprecated || e.fromServer || !e.contentHash) continue
       const nm = normName(e.lxName || e.scriptName || e.name)
-      if (!nm) continue
-      if (isWeakBaseName(nm)) continue   // P-1432 实测：'main' 通用名组 6 条白耗预算，弱名守卫与 _dedupe 同口径
-      if (!this._deepIncomplete(e)) continue
-      ;(groups[nm] = groups[nm] || []).push(e)
+      if (!nm || isWeakBaseName(nm)) continue
+      ;(byNameAll[nm] = byNameAll[nm] || []).push(e)
+    }
+    const depthOf = (x) => (x && x.deep && x.deep.metrics && x.deep.metrics.depth) || ''
+    for (const nm of Object.keys(byNameAll)) {
+      const g = byNameAll[nm]
+      if (g.length < 2) continue
+      // v1.15：quick 的平台数是抽样噪声，不能当质量证据（用户 2026-12-08 拍板）。
+      // 所以只要组里还有 quick 条目，就得把它补测成 full——不管组里有没有 full 对照。
+      // 否则 quick 之间会永远卡在 pendingDuel（既不判也不测），同名组无限堆积。
+      const hasQuick = g.some(x => depthOf(x) === 'quick')
+      for (const e of g) {
+        const needDeep = this._deepIncomplete(e) || (hasQuick && depthOf(e) === 'quick')
+        if (!needDeep) continue
+        ;(groups[nm] = groups[nm] || []).push(e)
+      }
     }
     let probes = 0
     let rlSkip = 0
     for (const [nm, group] of Object.entries(groups)) {
-      if (group.length < 2) continue
+      // v1.15：单条也要补（组里只有一条 quick、其余已是完整 full 证据的情形很常见），
+      // 否则它永远带着抽样噪声被老版本的 5/5 压着。
+      const groupHasQuick = (byNameAll[nm] || []).some(x => depthOf(x) === 'quick')
+      if (group.length < 2 && !groupHasQuick) continue
       for (const e of group) {
         const code = (typeof e.code === 'string' && e.code) ? e.code : ''
         if (!code) continue
@@ -5903,10 +6154,6 @@ class Hunter {
     if (idNote) this.log(idNote, '巡检', 'warn')
     const pid = svc.acct && svc.acct.id
     const items = buildPatrolItems(this.store.imported, this.store.db.sources, aliveLxIds, pid, cfg.activePlatformId)
-    // 私人音源由 buildPatrolItems 整体排除；这里只做一次可见提示，避免用户以为「巡检漏了我的源」。
-    const privateSkipped = Object.keys(this.store.imported || {})
-      .filter(srcId => { const e = this.store.db.sources[srcId]; return e && e.private }).length
-    if (privateSkipped) this.log(`已跳过 ${privateSkipped} 个私人音源（不参与巡检，可在音源库手动检测）`, '巡检')
     if (!items.length) {
       this.job = { running: false, type: '', cancel: false, progress: {}, step: '' }  // 占位回滚（提前返回路径）
       this.log('没有可巡检的已灌入音源（仅支持「本工具灌入且本地有对应记录」的音源）', '巡检', 'warn')
@@ -6030,8 +6277,7 @@ class Hunter {
         } else if (verdict === 'dead') {
           // 自动删除优先于自动禁用：开启 patrolAutoDelete 且连续失效达阈值时，从服务端+本地一并移除。
           // 本地未灌入服务端（无 lxId / 服务端已不存在）的源不删，只禁用。
-          // 私人音源（v1.10.0）绝不自动删除：用户手动导入的个人源，失效了也只禁用，本体留在库里。
-          // （服务端侧删除同样跳过——私人源常由用户直接在平台上维护，自动删容易误伤。）
+          // v1.15：私人音源不再豁免自动删除，与普通源同口径（用户 2026-12-08 拍板）。
           const streak = Number(rec.patrolFailStreak) || 0
           // 「禁用先于删除」红线（index.html 巡检设置区明示）：能进删除分支的源，必须在前一轮
           // 就已经被判死并禁用过 —— 即本轮 streak 要**严格大于**本轮实际判死阈值。
@@ -6044,9 +6290,10 @@ class Hunter {
           const effNeed = judgeNeed > 0
             ? Math.max(Number(cfg.patrolDeleteAfter) || 3, judgeNeed + 1)
             : (Number(cfg.patrolDeleteAfter) || 3)
-          // !e.private 为纵深防御：buildPatrolItems 已在队列层把私人源全部排除，
-          // 这里再守一次，防止将来有人从别的入口直接塞条目进来时被误删。
-          const wantDelete = patrolAutoDeleteWanted(cfg, streak, effNeed) && !e.private
+          // v1.15.1：单条「保留」开关（e.keep=true）——设了就只禁用、绝不自动删除；
+          // 没设的与普通源完全一样（照常按阈值自动删除）。其它待遇（重测/失效累计/
+          // 去重/AI 复检）不受影响，keep 只守自动删除这一条。
+          const wantDelete = !e.keep && patrolAutoDeleteWanted(cfg, streak, effNeed)
           if (wantDelete) {
             try {
               const r = await this._patrolEnqueueServerWrite('delete', async () => {
@@ -6074,6 +6321,7 @@ class Hunter {
               else if (t.message) this.log(`巡检失效，但自动禁用失败：${name} — ${t.message}`, '巡检', 'warn')
             }
           } else if (cfg.patrolAutoDisable !== false) {
+            if (e.keep) this.log(`音源已设「保留」，跳过自动删除，仅自动禁用：${name} — ${note}`, '巡检', 'warn')
             const t = await this._patrolEnqueueServerWrite('disable', () => this._safePlatforms(cfg, lxId, ['wy', 'tx', 'kw', 'kg', 'mg'], '自动禁用', ownerById.get(lxId)))
             if (t.success) { disabled++; rec.disabledByPatrol = true; this.log(`巡检失效，已自动禁用：${name} — ${note}`, '巡检', 'warn') }
             else if (t.message) this.log(`巡检失效，但自动禁用失败：${name} — ${t.message}`, '巡检', 'warn')
@@ -6361,4 +6609,6 @@ module.exports = { Hunter, normName, identityMismatch, formatIntervalHours, patr
   checkUpdateTipUrl, knownHostsForEntry, checkUpdateTipHostBelongsTo, isSameSiteHost, isValidPublicHostShape,
   // R9（v1.13.15）：通配 DNS 封堵 + 解析后 IP 判定 + updateurl:: 硬规则的判定函数
   isWildcardDnsHost, WILDCARD_DNS_SUFFIXES, checkUpdateTipResolvedIp,
-  isUpdateUrlEntry, preferRealSource, UPDATE_URL_ID_PREFIX }
+  isUpdateUrlEntry, preferRealSource, UPDATE_URL_ID_PREFIX,
+  // v1.14：内容身份校验 + 已验证追更条目判定
+  checkUpdateTipContentIdentity, isVerifiedUpdateEntry }

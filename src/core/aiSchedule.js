@@ -97,7 +97,8 @@ function aiSchedulePlan(cfg, aiState, now) {
 
 /**
  * 按范围筛选音源并返回前 limit 条的 id 数组。
- * 所有范围都先排除 deprecated / private（与现有口径一致）。
+ * 所有范围都先排除 deprecated（与现有口径一致）。
+ * v1.15：私人音源不再排除，与普通源齐平（用户 2026-12-08 拍板彻底齐平）。
  * 不修改传入数组。now 仅作签名占位（保留给未来按时间过滤，当前口径不使用）。
  */
 function selectScope(sources, scope, limit, now) {
@@ -118,7 +119,7 @@ function selectScope(sources, scope, limit, now) {
   }
   const out = []
   for (const e of arr) {
-    if (!e || e.deprecated || e.private) continue
+    if (!e || e.deprecated) continue
     if (!hit(e)) continue
     const id = e.id != null ? e.id : (e.scriptName || e.name)
     if (id != null) out.push(id)
