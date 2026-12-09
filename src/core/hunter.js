@@ -16,7 +16,7 @@ const { Store } = require('./store')
 // 2026-11-10 科学性复核：版本算法 / 身份键 / 质量判据统一到单一来源，
 // 不再各写一份（详见 src/core/version.js 顶部说明）。
 const { versionKey: versionNum, cmpVersion, verLabel } = require('./version')
-const { normName, nameBody, scriptName, candidateRepo, serverRepo, baseNameKey, pickHighestVersion, weakNameKey } = require('./identity')
+const { normName, nameBody, scriptName, candidateRepo, serverRepo, baseNameKey, pickHighestVersion, weakNameKey, dedupeGroupKey } = require('./identity')
 // v1.13.0：服务端动作（禁用 / 单平台禁用 / 隔离 / 删除）→ 本地冻结标记，防止「删了又灌回来」
 const { computeVeto, isFrozen, vetoReason, splitFrozen, VETO_PRIORITY, profileServerFleet, VETO_TYPES } = require('./serverVeto')
 // v1.13.0：定时爬取的下次允许时间（配额 → 代理/镜像 → 指数退避，纯函数）
@@ -2111,8 +2111,10 @@ class Hunter {
       const nm = normName(e.lxName || e.scriptName || e.name)
       if (!nm) continue
       if (isWeakBaseName(nm)) { weakSkipped++; continue }
-      if (!byName[nm]) { byName[nm] = e; continue }
-      const cur = byName[nm]
+      // 口径①（2026-12-09）：同仓才去重，跨仓同名各留代表（dedupeGroupKey 含仓库键）
+      const dkey = dedupeGroupKey(e)
+      if (!byName[dkey]) { byName[dkey] = e; continue }
+      const cur = byName[dkey]
       const dc = checkedDeep(cur), dn = checkedDeep(e)
       // P-1432：深检「不完整」（含 untested/pending，如实测报告的上游限流熔断场景）
       // 视同未完成——不参与质量对决定胜负，双方留待完整证据。否则限流一瞬间的
@@ -2134,18 +2136,21 @@ class Hunter {
             continue
           }
           dep(cur, e, 'oldVersion'); res.oldVersion++
-          byName[nm] = e
+          byName[dkey] = e
         } else {
           pendingDuel++   // 先测后判：双方都留，等检测裁决
         }
         continue
       }
-      const keep = this.betterKeeper(e, cur) ? e : cur
+      // 口径②：同名裁决用专用分层比较器（版本优先、平台否决）；返回 null=证据不可比，留待补测
+      const verdict = this.compareDedupeSameName(e, cur)
+      if (verdict === null) { pendingDuel++; continue }
+      const keep = verdict ? e : cur
       const drop = keep === e ? cur : e
       // v1.12.1：保留方是真版本迭代（有更新标记 / 同仓库更高版本）→ 标「已有更新版本」，
       // 这样被废的旧版在保留方深检全失效时能被 ②b 翻案恢复
       dep(drop, keep, this._isNewerIteration(keep, drop) ? 'oldVersionUpdated' : 'oldVersion'); res.oldVersion++
-      byName[nm] = keep
+      byName[dkey] = keep
     }
     // ②b 检测后的同名二次裁决（v1.7.0 按用户要求：同名内容更新以接口可用度选择）：
     //    检测前的占位裁决可能凭「有更新」留了新版、废了旧版；若新版深检确认失效，
@@ -2160,6 +2165,9 @@ class Hunter {
       if (!/^同名旧版本/.test(String(e.dupReason || ''))) continue
       const keeper = e.dupOf ? all.find(x => x.id === e.dupOf) : null
       if (!keeper || keeper.deprecated || !keeper.contentHash || keeper.contentHash === e.contentHash) continue
+      // 口径①（2026-12-09）：明确的跨仓同名不互相翻案；缺 repo（历史数据）不猜、放行
+      const keK = candidateRepo(e), kk = candidateRepo(keeper)
+      if (keK && kk && keK !== kk) continue
       // 证据悬殊才翻案：被废方有实测可用平台，且 keeper 实测 0 平台或未深检、可用平台明显更少。
       // 双方都有实测且差距 < 2 → 含糊，不动（误伤代价远大于漏判）。
       const ue = usableCount(e), uk = usableCount(keeper)
@@ -2225,6 +2233,51 @@ class Hunter {
         (fix.changed ? `；一致性收尾：指针改写 ${fix.repointed} 条、复活 ${fix.revived} 条（其中无深检证据 ${fix.unusableRevived} 条）、usable 矛盾态修正 ${fix.usableFixed} 条` : ''), '去重')
     }
     return res
+  }
+
+  /**
+   * 口径③（2026-12-09）判定：一个全灭的 contentHash 组是否已被「活的同名跨-hash keeper」干净接手。
+   * 满足全部条件才返回 true（跳过复活、尊重同名裁决）：
+   *  - 组内至少一条 dupReason 以「同名旧版本」开头（纯同内容/VERSION_DEAD 组不许豁免）；
+   *  - 每条废弃条目都没有断链（不在 brokenSet），且 dupOf 直指同一个 keeper；
+   *  - keeper 活着、跨 contentHash、normName 与被废方一致、且不是未验证追更链（R9）；
+   *  - 没有任何「同内容」理由却跨 hash 指向的伪重复（那正是 8197 的内容丢失形态）。
+   * 任一不满足 → false → b 段照常复活，守住「绝不丢内容」底线。
+   */
+  _hasLiveKeeperTakingOver(g, hash, byId, brokenSet) {
+    let keeperId = null
+    let hasOldReason = false
+    for (const e of g) {
+      const reason = String(e.dupReason || '')
+      if (reason.indexOf('同名旧版本') === 0) hasOldReason = true
+      // 同 hash 组内的「同内容重复」副本：dep() 只写自己，dupOf 常为空。
+      // 它们与被同名裁决废掉的伙伴内容完全相同、一起被废；内容由那个活 keeper 承载，
+      // 不算独立的内容丢失。跳过其链判定，但整组是否豁免由「被同名裁决废的条目」链收敛决定。
+      if (reason.indexOf(DUP_REASON_MARK.SAME_CONTENT) !== -1) continue
+      // 沿 dupOf 链走到终点：被同名裁决废的条目常是「旧版→跨 hash keeper」。
+      // 任一环节断链/成环/悬空 → 不豁免（8197 形态）。
+      let cur = e, seen = new Set(), hops = 0
+      while (cur && cur.deprecated && cur.dupOf) {
+        if (seen.has(cur.id)) return false                 // 成环
+        if (brokenSet.has(cur.id)) return false           // 本轮识别出的断链
+        seen.add(cur.id)
+        const next = byId[cur.dupOf]
+        if (!next) return false                           // 悬空
+        cur = next
+        if (++hops > 200) return false
+      }
+      // 终点必须是：活着、跨 contentHash、同名、非未验证追更链
+      if (!cur || cur.deprecated) return false
+      if (!cur.contentHash || cur.contentHash === hash) return false
+      if (isUpdateUrlEntry(cur) && !isVerifiedUpdateEntry(cur)) return false
+      const en = normName(e.lxName || e.scriptName || e.name)
+      const kn = normName(cur.lxName || cur.scriptName || cur.name)
+      if (!en || en !== kn) return false
+      if (keeperId === null) keeperId = cur.id
+      else if (keeperId !== cur.id) return false          // 收敛到不同 keeper，不算干净接手
+    }
+    // 至少一条是「同名旧版本」理由：纯同内容全灭组不许豁免（8197 必须照常救）
+    return hasOldReason && keeperId !== null
   }
 
   /**
@@ -2360,6 +2413,10 @@ class Hunter {
       const g = groups[hash]
       if (g.length < 2) continue                     // 单条组不是「内容丢失」，不兜底
       if (g.some(e => !e.deprecated)) continue       // 组里还有活的，无需兜底
+      // 口径③（2026-12-09 用户拍板）：全组被「同名旧版本」有意判废、且所有 dupOf
+      //   干净收敛到同一个活着的跨-hash 同名 keeper（内容由新版承载，没丢）→ 尊重裁决、不复活，
+      //   止住「判旧→复活→再判旧」震荡。keeper 死/悬空/断链/伪重复/未验证追更链 → 一律照常复活（守 8197）。
+      if (this._hasLiveKeeperTakingOver(g, hash, byId, brokenSet)) continue
       // 全灭：择优复活一条。口径 = 实测可用 > 有深检 > 更新时间 > 版本号 > id 小者
       let pick = null
       for (const e of g) {
@@ -2562,6 +2619,37 @@ class Hunter {
     // quick 的平台数是抽样噪声，不能当质量证据：只要有一方是 quick 就不比平台数
     if (da === 'quick' || db === 'quick') return false
     return da === db
+  }
+
+  /**
+   * 口径②（2026-12-09 用户拍板）：dedupe 同名裁决专用分层比较器。
+   * 与 betterKeeper 的区别：这里版本优先于延迟/音质，但平台数作为「否决票」而非正向选择器。
+   * 分三层，返回：true=a 留 / false=b 留 / null=不可裁决（调用方走 pendingDuel）。
+   *  ① 证据对等门禁：任一方没深检、_deepIncomplete、quick/full 不可比 → null（复用现有护栏，
+   *     豆包 v9.3.3 / doujs 8.10.12-r1 误废防护不动）。
+   *  ② 平台数否决票：一方 0 平台 → 留另一方；明显更少（差≥2）→ 留多的；
+   *     差≤1 不算「质」的损失，不否决，进入版本层（避免低平台数压过版本）。
+   *  ③ 版本优先：cmpVersion 高者留；同分才用 compareVerdict 的延迟/音质做 tiebreak，最后 id。
+   * 不改公用 compareVerdict（它还管排序/展示），不动灌入侧 sameNameVerdict。
+   */
+  compareDedupeSameName(a, b) {
+    const da = a && a.deep && a.deep.checkedAt ? a.deep : null
+    const db = b && b.deep && b.deep.checkedAt ? b.deep : null
+    // ① 证据对等门禁
+    if (!da || !db || this._deepIncomplete(a) || this._deepIncomplete(b) || !this._evidenceComparable(a, b)) return null
+    const na = usableCount({ deep: da }), nb = usableCount({ deep: db })
+    // ② 平台数否决票：0 平台、或差距≥2 才算「明显更劣」
+    if (na === 0 && nb > 0) return false
+    if (nb === 0 && na > 0) return true
+    if (Math.abs(na - nb) >= 2) return na > nb
+    // ③ 版本优先
+    const vc = cmpVersion(a.scriptVersion || a.scriptName || a.name,
+                          b.scriptVersion || b.scriptName || b.name)
+    if (vc !== 0) return vc > 0
+    // 同分：延迟/音质 tiebreak（compareVerdict 字典序），再 id 稳定
+    const v = compareVerdict(a, b)
+    if (v.cmp !== 0) return v.cmp > 0
+    return String(a.id) < String(b.id)
   }
 
   betterKeeper(a, b) {
@@ -3545,8 +3633,9 @@ class Hunter {
               // 同名即时去重（本批内）：内容不同视为版本迭代，只留更好的一条
               // （服务端原生音源不参与，理由同上）
               const nmKey = normName(e.lxName || e.scriptName || e.name)
-              if (nmKey && !e.deprecated && !e.fromServer) {
-                const prev = nameByNorm[nmKey]
+              const dkey = dedupeGroupKey(e)
+              if (nmKey && dkey && !e.deprecated && !e.fromServer) {
+                const prev = nameByNorm[dkey]
                 if (prev && prev.entry.id !== e.id) {
                   // P-1432：任一方深检不完整（quick 的 untested / 上游限流熔断）→ 不当场废弃，
                   // 双方留待检测收尾的「同名并存自动深检」收敛（doujs r2 实测：限流瞬间的
@@ -3556,7 +3645,10 @@ class Hunter {
                   // ⚠️ R9 硬规则：真音源不因同名对决被追更链条目挤掉
                   //   （betterKeeper 内部已有该规则，这里是「即时去重」这条独立路径的兜底）
                   const hardKeep = preferRealSource(prev.entry, e)
-                  const keep = hardKeep || (this.betterKeeper(prev.entry, e) ? prev.entry : e)
+                  // 口径②：即时同名裁决也用专用分层比较器（版本优先、平台否决）
+                  const verdict = this.compareDedupeSameName(prev.entry, e)
+                  if (verdict === null) continue
+                  const keep = hardKeep || (verdict ? prev.entry : e)
                   const drop = keep === prev.entry ? e : prev.entry
                   delete drop.checking   // P-1432：被废条目若残留检测中标记一并清掉，避免状态卡「检测中…」
                   if (drop.usable) usable--
@@ -3567,10 +3659,10 @@ class Hunter {
                   drop.dupReason = (drop.deep && drop.deep.checkedAt && usableCount(drop) === 0 && usableCount(keep) > 0)
                     ? DUP_REASON.VERSION_DEAD : DUP_REASON.OLD_VERSION
                   depInline++
-                  nameByNorm[nmKey] = { entry: keep, deep: keep.deep }
+                  nameByNorm[dkey] = { entry: keep, deep: keep.deep }
                   this.emit('source-updated', drop)
                 } else if (!prev) {
-                  nameByNorm[nmKey] = { entry: e, deep: e.deep }
+                  nameByNorm[dkey] = { entry: e, deep: e.deep }
                 }
               }
             }
@@ -5566,7 +5658,9 @@ class Hunter {
       if (e.deprecated || e.fromServer || !e.contentHash) continue
       const nm = normName(e.lxName || e.scriptName || e.name)
       if (!nm || isWeakBaseName(nm)) continue
-      ;(byNameAll[nm] = byNameAll[nm] || []).push(e)
+      // 口径①：补测对照也按同仓分组，跨仓同名不互为对照
+      const dkey = dedupeGroupKey(e)
+      ;(byNameAll[dkey] = byNameAll[dkey] || []).push(e)
     }
     const depthOf = (x) => (x && x.deep && x.deep.metrics && x.deep.metrics.depth) || ''
     for (const nm of Object.keys(byNameAll)) {

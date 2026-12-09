@@ -149,7 +149,22 @@ function weakNameKey(s) {
   return normName(s).replace(/[^\w\u4e00-\u9fff]/g, '')
 }
 
+/**
+ * 本地去重的同名分组键（2026-12-09 用户拍板口径①）：同仓严格去重、跨仓各留代表。
+ *  - 有同源键：repoKey + normName 组合——只有同一仓库的同名条目才聚到一组互比；
+ *    不同仓库的同名脚本（可能是两个作者独立实现）各成一组，不互相淘汰。
+ *  - 无同源键（repo 缺失/占位/格式无法解析）：用条目 id 单独成组，
+ *    绝不把「无 repo」的条目混成一组去跨仓比较（那会退化成事实上的全局跨仓去重）。
+ * 与灌入侧 sameNameVerdict 的 provenDifferent「证据不足 rename 并存」口径一致。
+ */
+function dedupeGroupKey(e) {
+  const nm = normName(e && (e.lxName || e.scriptName || e.name))
+  const rk = candidateRepo(e)
+  if (rk && nm) return rk + '::' + nm
+  return 'norepo:' + String((e && e.id) || '')   // 缺证据各自成组，不混成跨仓大杂烩
+}
+
 module.exports = {
   normName, repoKey, nameBody, scriptName, candidateRepo, serverRepo, isSameRepo,
-  stripVersionSuffix, baseNameKey, pickHighestVersion, weakNameKey, PLACEHOLDER_REPO
+  stripVersionSuffix, baseNameKey, pickHighestVersion, weakNameKey, dedupeGroupKey, PLACEHOLDER_REPO
 }
