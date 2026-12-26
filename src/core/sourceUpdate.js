@@ -62,6 +62,9 @@ function serverMeta(s) {
     supportedSources: Array.isArray(s.supportedSources) ? s.supportedSources.slice()
       : (Array.isArray(s.sources) ? s.sources.slice() : []),
     disabledSources: Array.isArray(s.disabledSources) ? s.disabledSources.slice() : [],
+    autoDisabledSources: Array.isArray(s.autoDisabledSources) ? s.autoDisabledSources.slice() : [],
+    disableReason: s.disableReason || null,
+    status: s.status || null,
     owner: s.owner || 'open',
     enabled: s.enabled !== false,
     script: s.script || s.code || ''
@@ -148,7 +151,11 @@ function pairSources(serverList, candidates, opts) {
         via: 'none', relation: 'none', serverVersion: s.version, candidateVersion: '',
         repo: '', hashMatch: false, missingEvidence,
         // S3：删旧前先把服务端状态存档，upload 后按新 id 重建
-        serverState: { enabled: s.enabled, disabledSources: s.disabledSources }
+        serverState: {
+          enabled: s.enabled, disabledSources: s.disabledSources,
+          autoDisabledSources: s.autoDisabledSources || [],
+          disableReason: s.disableReason || null, status: s.status || null
+        }
       },
       signals: signals,
       candidate: null
@@ -443,15 +450,15 @@ function createUpdater(o) {
         // 先验证后删；安全不降级：requireUnsafe 一律不重试
         const v = await adapter.validate(acct, code)
         const d = v && v.data
-        if (!v || v.ok === false || (d && d.success === false)) {
-          throw new Error('validate 未通过' + (d && d.requireUnsafe ? '（脚本需要 allowUnsafeVM，更新不降级放行）' : ''))
+        if (!v || v.ok === false || (d && (d.success === false || d.valid === false))) {
+          throw new Error('validate 未通过' + (d && d.requireUnsafe ? '（脚本需要 allowUnsafeVM，更新不降级放行）' : '') + (d && d.error ? '：' + d.error : ''))
         }
         rec.steps.push('validate')
         const meta = (d && (d.metadata || d.meta)) || {}
         if (meta.name && nameBody(meta.name) !== nameBody(it.name)) {
           throw new Error('候选 @name 与服务端条目名不一致，放弃更新以免生成新 id')
         }
-        const del = await adapter.remove(acct, it.id, { owner: it.owner })
+        const del = await adapter.remove(acct, it.id, { owner: it.owner, trashedBy: 'replace' })
         if (!del || del.success === false) throw new Error('删除旧条目失败：' + String((del && del.message) || ''))
         deleted = true
         rec.steps.push('delete(旧脚本进服务端回收站，可回滚)')
@@ -461,19 +468,26 @@ function createUpdater(o) {
         rec.ok = true
         rec.newId = up.id || null
         // S3-B：lxserver 按 @name 生成 id，版本写进名字时 id 必变 → 按新 id 重建状态
-        if (rec.newId && typeof adapter.setPlatforms === 'function' &&
-            rec.serverState && rec.serverState.disabledSources.length) {
-          const m = await adapter.setPlatforms(acct, rec.newId, rec.serverState.disabledSources, { owner: it.owner })
-          rec.stateMigration = rec.stateMigration || {}
-          rec.stateMigration.platforms = !!(m && m.success !== false)
-          rec.steps.push('migrate:platforms')
-        }
-        if (rec.newId && typeof adapter.toggle === 'function' &&
-            rec.serverState && rec.serverState.enabled === false) {
-          await adapter.toggle(acct, rec.newId, false, { owner: it.owner })
-          rec.stateMigration = rec.stateMigration || {}
-          rec.stateMigration.enabled = true
-          rec.steps.push('migrate:enabled')
+        // 剔除巡检自动关闭的平台（只迁手动关闭）；after-import/load-failed/probe-dead/failed 的停用不迁移
+        if (rec.newId && rec.serverState) {
+          const ss = rec.serverState
+          if (typeof adapter.setPlatforms === 'function' && ss.disabledSources && ss.disabledSources.length) {
+            const autoSet = new Set((ss.autoDisabledSources || []).map(x => String(x).toLowerCase()))
+            const migOff = ss.disabledSources.filter(x => !autoSet.has(String(x).toLowerCase()))
+            if (migOff.length) {
+              const m = await adapter.setPlatforms(acct, rec.newId, migOff, { owner: it.owner })
+              rec.stateMigration = rec.stateMigration || {}
+              rec.stateMigration.platforms = !!(m && m.success !== false)
+              rec.steps.push('migrate:platforms')
+            }
+          }
+          if (typeof adapter.toggle === 'function' && ss.enabled === false &&
+              (ss.disableReason === 'manual' || (!ss.disableReason && ss.status !== 'failed'))) {
+            await adapter.toggle(acct, rec.newId, false, { owner: it.owner })
+            rec.stateMigration = rec.stateMigration || {}
+            rec.stateMigration.enabled = true
+            rec.steps.push('migrate:enabled')
+          }
         }
         log('已更新「' + it.name + '」（旧 id ' + it.id + ' → 新 id ' + (rec.newId || '?') + '）')
       } catch (e) {

@@ -135,7 +135,7 @@ function computeVeto(p) {
       // 脚本更新后 contentHash 变化会自动解冻（见上方 sha 比对）。
       type = VETO_TYPES.UNLOADED
       detail = '服务端试运行加载失败、未注册任何平台（未知源）；脚本更新后自动解冻'
-    } else if (rec.needUnsafeVM === true && srv.enabled === false && srv.disableReason !== 'after-import') {
+    } else if (rec.needUnsafeVM === true && srv.enabled === false && srv.disableReason !== 'after-import' && srv.disableReason !== 'load-failed') {
       // v1.14.2（2026-11-24）：服务端因「脚本需要原生 VM 而没加白」把启用回滚了。
       // 为什么单列：这类源在服务端是 enabled=false 且**没有 status 字段**（回滚时 apiStatus
       // 被 delete），不先拦住就会落进下面的 disabled 分支，被当成「用户主动停用」冻 24h ——
@@ -161,13 +161,22 @@ function computeVeto(p) {
       // 这是灌入落盘时的默认停用，等 lxserver 停用源复检验证后自动启用 ——
       // 不是用户的处置意图。把它当处置打标会锁死「验证→启用」的闭环。
       // 复检判死升级的 probe-dead、用户手动停用的 manual/无标签 照旧冻结。
-      if (srv.disableReason === 'after-import') { continue }
+      // load-failed（启用加载失败被服务端自动回滚）同 after-import 一样会被 sourceDisabledProbe 自动复测启用，不冻结。
+      if (srv.disableReason === 'after-import' || srv.disableReason === 'load-failed') { continue }
       type = VETO_TYPES.DISABLED
       detail = srv.disableReason === 'probe-dead'
         ? '服务端复检判定无效，已自动停用（非你手动）'
         : '服务端关闭了该源（enabled=false，非你手动）'
     } else {
-      const off = Array.isArray(srv.disabledSources) ? srv.disabledSources.filter(Boolean) : []
+      const rawOff = Array.isArray(srv.disabledSources) ? srv.disabledSources.filter(Boolean) : []
+      // 剔除「巡检自动关闭的平台」与「hunter 自己巡检关掉（rec.disabledByPatrol）的平台」：
+      // 这些不是用户手动关平台，不该据此触发全平台冻结或记部分关闭；老服务端不返回 autoDisabledSources 时为空数组，行为不变。
+      const autoSet = new Set((Array.isArray(srv.autoDisabledSources) ? srv.autoDisabledSources : []).map(x => String(x).toLowerCase()))
+      const patrolOff = rec.disabledByPatrol === true ? ['kg', 'tx', 'wy', 'kw', 'mg'] : []
+      const isNonManual = x => autoSet.has(String(x).toLowerCase()) || patrolOff.indexOf(String(x).toLowerCase()) !== -1
+      const off = rawOff.filter(x => !isNonManual(x))
+      // 全平台判定仍按「生效的 disabledSources 覆盖 supportedSources」看，但只有手动关闭（或未知归属）的部分算冻结依据：
+      // 若生效全关而手动关为空（全被巡检关掉），不触发全平台冻结，也不写 partial 标记。
       const all = Array.isArray(srv.supportedSources) ? srv.supportedSources.filter(Boolean) : []
       if (off.length && all.length && all.every(x => off.indexOf(x) !== -1)) {
         // 全部平台都被关 = 实际等于整源不可用 → 冻结

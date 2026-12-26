@@ -4312,10 +4312,28 @@ class Hunter {
         // 服务端已有一份内容相同的音源（同名命中，或按脚本内容指纹比对命中）：不重复上传，
         // 直接把本地这条挂到服务端那一条上，标记为「已灌入」。
         const srv = item.sameContentServer
-        this._markImported(e, svc, srv.id, srv.name || name, srv.supportedSources || [], true, codeCache[e.id])
-        this.log(tag + '服务端已有同内容音源，已标记已灌入（跳过上传）：' + name, '灌入', 'info')
+        let extra = null, syncedMsg = ''
+        // 灌入后默认停用（after-import）不是用户手动停用：若仍停用且账号开启启用后启用，补一次 toggle(true)。
+        // 补启用失败不阻断「已同步」记账，但如实把失败与 needUnsafeVM 写进结果与账本。
+        if (srv.enabled === false && srv.disableReason === 'after-import' && svc.acct.enableAfterImport !== false &&
+            svc.adapter && typeof svc.adapter.toggle === 'function') {
+          try {
+            const t = await svc.adapter.toggle(svc.acct, srv.id, true, { owner: srv.owner })
+            if (t && t.success !== false) {
+              syncedMsg = '（已补启用灌入后停用的同内容音源）'
+            } else {
+              const errTxt = (t && (t.message || t.error)) || '启用被拒绝'
+              syncedMsg = `（同内容已在服务端，但补启用失败：${errTxt}）`
+              if (t && t.needUnsafeVM) extra = { needUnsafeVM: true, vmGloballyEnabled: t.vmGloballyEnabled }
+            }
+          } catch (te) {
+            syncedMsg = '（同内容已在服务端，但补启用异常：' + String((te && te.message) || te) + '）'
+          }
+        }
+        this._markImported(e, svc, srv.id, srv.name || name, srv.supportedSources || [], true, codeCache[e.id], extra)
+        this.log(tag + '服务端已有同内容音源，已标记已灌入（跳过上传）' + syncedMsg + '：' + name, '灌入', 'info')
         await sleep(80)
-        return Object.assign(base(), { status: 'synced', lxId: srv.id, message: item.why || '服务端已有内容相同的音源，已标记为已灌入（未重复上传）', platforms: srv.supportedSources || [] })
+        return Object.assign(base(), { status: 'synced', lxId: srv.id, message: (item.why || '服务端已有内容相同的音源，已标记为已灌入（未重复上传）') + syncedMsg, platforms: srv.supportedSources || [] })
       }
       if (item.replaceServer) {
         // 同名 + 内容不同 + 开启自动替换（默认）：先删服务端旧版，再传新版本 ——
@@ -4328,16 +4346,20 @@ class Hunter {
         const oldState = {
           id: srv.id, name: srv.name || name, owner: srv.owner,
           enabled: srv.enabled !== false,
-          disabledSources: Array.isArray(srv.disabledSources) ? srv.disabledSources.slice() : []
+          disableReason: srv.disableReason || null,
+          status: srv.status || null,
+          disabledSources: Array.isArray(srv.disabledSources) ? srv.disabledSources.slice() : [],
+          autoDisabledSources: Array.isArray(srv.autoDisabledSources) ? srv.autoDisabledSources.slice() : []
         }
         replaceInfo = { oldState, deleted: false, migration: null, trash: null, restored: null }
-        const rm = await svc.adapter.remove(svc.acct, srv.id, { owner: srv.owner })
+        const rm = await svc.adapter.remove(svc.acct, srv.id, { owner: srv.owner, trashedBy: 'replace' })
         if (!rm.success) {
           this.log(tag + `替换失败：服务端旧版「${srv.name || name}」删除失败（${rm.message}），退回改名上传`, '灌入', 'warn')
           r = await this._uploadRenamed(svc, code, item.baseName, p.serverByName, p.usedRename)
           if (r && r.success) r.replacedFallback = 'renamed'
         } else {
           replaceInfo.deleted = true
+          if (p.serverIds) p.serverIds.delete(srv.id)
           // 轻量 B：旧版已删、新版未装。记一笔持久化中间态，避免本轮异常退出后
           // 下一轮把「自己删的」当「用户删的」冻成 removed（旧版再也回不来）。
           this._setPendingReplace(e.id, srv.id, svc.acct.id)
@@ -4354,21 +4376,28 @@ class Hunter {
         if (r && r.success) {
           // 新版已装上 → 清掉替换中间态（无论兜底改名还是正常灌入）
           this._clearPendingReplace(e.id, srv.id)
-          // S3-B：按新 id 重建平台开关与启用态（lxserver 零改动，状态也由 lx-hunter 主导）
+          // S3-B：按新 id 重建平台开关与启用态（剔除巡检自动关闭的平台；只迁用户手动停用）
+          // 注意同 id 替换时服务端 handleDelete 不会清 states.json 里的 disabledSources，却把 probe-status 的 autoDisabled 删了，
+          // 因此若旧状态含自动关闭平台，同 id 也必须把清理后的 migOff 写回 states.json，否则新源一装上就继承「全平台关闭」。
           const ad = svc.adapter
           const canMigrate = typeof ad.setPlatforms === 'function' || typeof ad.toggle === 'function'
-          if (canMigrate && r.id && r.id !== srv.id) {
+          if (canMigrate && r.id) {
             const mig = {}
+            const autoSet = new Set(oldState.autoDisabledSources.map(x => String(x).toLowerCase()))
+            const migOff = oldState.disabledSources.filter(x => !autoSet.has(String(x).toLowerCase()))
+            const hadAutoOff = oldState.disabledSources.length !== migOff.length
             try {
-              if (oldState.disabledSources.length && typeof ad.setPlatforms === 'function') {
-                const m = await ad.setPlatforms(svc.acct, r.id, oldState.disabledSources, { owner: r.owner || srv.owner })
+              if (typeof ad.setPlatforms === 'function' &&
+                  ((r.id !== srv.id && migOff.length > 0) || (r.id === srv.id && hadAutoOff))) {
+                const m = await ad.setPlatforms(svc.acct, r.id, migOff, { owner: r.owner || srv.owner })
                 mig.platforms = !!(m && m.success !== false)
               }
-              if (oldState.enabled === false && typeof ad.toggle === 'function') {
+              if (r.id !== srv.id && oldState.enabled === false && typeof ad.toggle === 'function' &&
+                  (oldState.disableReason === 'manual' || (!oldState.disableReason && oldState.status !== 'failed'))) {
                 const t = await ad.toggle(svc.acct, r.id, false, { owner: r.owner || srv.owner })
                 mig.enabled = !!(t && t.success !== false)
               }
-              this.log(tag + `已按新 id=${r.id} 重建旧状态（禁用平台 ${oldState.disabledSources.join('/') || '无'}，启用态 ${oldState.enabled}）`, '灌入', 'info')
+              this.log(tag + `已按新 id=${r.id} 重建旧状态（禁用平台 ${migOff.join('/') || '无'}，启用态 ${oldState.enabled}）`, '灌入', 'info')
             } catch (me) {
               mig.error = String((me && me.message) || me)
               this.log(tag + '状态重建失败（新版已装上，请手动恢复平台开关）：' + mig.error, '灌入', 'warn')
@@ -4403,6 +4432,7 @@ class Hunter {
                 replaceInfo.trash.file = hit.file
                 const rr = await ad.restoreTrash(svc.acct, oldState.owner, hit.file)
                 replaceInfo.restored = !!(rr && rr.success !== false)
+                if (replaceInfo.restored && p.serverIds) p.serverIds.add(srv.id)
               } else replaceInfo.restored = false
             } catch (re) {
               replaceInfo.restored = false
@@ -4432,6 +4462,7 @@ class Hunter {
         }
       }
       if (r && r.success) {
+        if (p.serverIds && r.id) p.serverIds.add(r.id)
         // v1.14.2（2026-11-24）：upload 成功 ≠ 服务端真的启用了。
         // afterImport 里那次 toggle 很可能因 requireUnsafe 被服务端回滚（enabled 回到 false），
         // 这种情形必须把 needUnsafeVM 一起记进账本，否则 computeVeto 只会看到 enabled=false
@@ -4979,7 +5010,7 @@ class Hunter {
       // 也不要用错平台的 id 去「证明」内容没变。
       const lxId = this._recLxIdOn(rec, platformId, activeId)
       if (lxId == null) continue
-      out[eid] = { hash: rec.contentHash, lxId, name: rec.name || '' }
+      out[eid] = { hash: rec.contentHash, lxId, name: rec.name || '', disabledByPatrol: !!rec.disabledByPatrol }
     }
     return out
   }
@@ -5096,6 +5127,16 @@ class Hunter {
     const srvDeclared = Array.isArray(srv.supportedSources) ? srv.supportedSources.slice() : []
     const srvOff = Array.isArray(srv.disabledSources) ? srv.disabledSources.slice() : []
     const offSet = new Set(srvOff.filter(Boolean).map(p => String(p).toLowerCase()))
+    // 剔除巡检自动关闭的平台（srv.autoDisabledSources 由 lxserver list 透出，老服务端无此字段则为空）
+    // 与 hunter 自己巡检关闭（账本 disabledByPatrol）的平台：这些不是「用户主动停用」的治理信号。
+    const autoOffSet = new Set((Array.isArray(srv.autoDisabledSources) ? srv.autoDisabledSources : []).map(p => String(p).toLowerCase()))
+    const ledgerInfo = (opt && opt.ledger) || {}
+    const patrolOff = ledgerInfo.disabledByPatrol === true
+    const manualOff = srvOff.filter(p => {
+      const k = String(p == null ? '' : p).toLowerCase()
+      return !autoOffSet.has(k) && !patrolOff
+    })
+    const manualOffSet = new Set(manualOff.map(p => String(p).toLowerCase()))
     const seenPlat = new Set()
     const srvPlats = srvDeclared.filter(p => {
       const k = String(p == null ? '' : p).toLowerCase()
@@ -5105,15 +5146,20 @@ class Hunter {
     })
     const srvN = srvPlats.length
     const declaredN = new Set(srvDeclared.filter(Boolean).map(p => String(p).toLowerCase())).size
-    // 全禁用 carve-out：声明过平台、但有效平台为 0 且全部被禁 → 用户主动停用，维持冻结/skip，
+    // 全禁用 carve-out：声明过平台、但有效平台为 0 且全部被**手动**禁用 → 用户主动停用，维持冻结/skip，
     // 不能被"本地实测更多"翻案覆盖用户治理（含 enableAfterImport 豁免交给 serverVeto/skip 口径）。
-    const srvAllDisabled = declaredN > 0 && srvN === 0 && offSet.size > 0 &&
-      srvDeclared.length > 0 && srvDeclared.every(p => offSet.has(String(p == null ? '' : p).toLowerCase()))
+    const srvAllDisabled = declaredN > 0 && manualOff.length > 0 &&
+      srvDeclared.length > 0 && srvDeclared.every(p => manualOffSet.has(String(p == null ? '' : p).toLowerCase()))
+    // 平台全被巡检自动关闭（当前可用 0 个、手动关闭 0 个、未整源禁用）：用户没停用，源实际处于「零可用平台」状态
+    const srvAutoAllOff = declaredN > 0 && srvN === 0 && manualOff.length === 0 && offSet.size > 0 &&
+      srv.enabled !== false && !srv.isolated
     // C（2026-11-23）治理信号：都是服务端 list 已返回 / serverVeto 已算好的字段，零新增请求。
     //   after-import 停用豁免（disableReason==='after-import'）不算用户冻结（computeVeto 已豁免）；
     //   只有"全禁用 / 隔离 / 整源禁用 / 加载失败零平台"才是真冻结；候选 regression/veto 在队列层 splitFrozen 跳过。
     const srvGoverned = !!(srvAllDisabled || srv.enabled === false || srv.isolated ||
       (srv.status === 'failed' && srvDeclared.length === 0))
+    // enabled=true 但运行状态 failed 的「假成功坏源」：不再受「平台声明保护」而拒绝新版本替换（需本地实测有可用平台）
+    const srvBroken = srv.status === 'failed' && srv.enabled !== false && !srv.isolated && !srvAllDisabled
     const newN = checked ? usableCount(e) : -1
     const localPlats = checked ? usableKeys(e) : []
 
@@ -5123,14 +5169,22 @@ class Hunter {
       return { act: 'skip', why: '本地实测 0 个可用平台 → 不替换（保留服务端现条目，避免越换越差）' }
     }
 
+    // enabled=true 但加载失败（非整源手动禁用）：本地实测有可用平台的新版允许直接替换坏源，无需版本/仓库证明
+    if (srvBroken && checked && newN > 0) {
+      if (c.replaceSameNameOnImport === false) {
+        return { act: 'rename', why: `服务端同名源运行失败（status=failed）但设置关闭了自动替换 → 改名并存` }
+      }
+      return { act: 'replace', why: `服务端同名源 enabled=true 但 status=failed（加载失败），本地实测 ${newN} 个平台可用 → 替换坏源` }
+    }
+
     // A carve-out：服务端声明过平台但全被用户禁用 → 视为主动停用，维持 skip（不覆盖治理）
     if (srvAllDisabled) {
       return { act: 'skip', why: `服务端声明 ${declaredN} 个平台但已全部禁用 → 视为用户主动停用，保留服务端（不覆盖治理）` }
     }
     // C（2026-11-23）治理保护：服务端源处于"整源禁用 / 隔离 / 全平台禁用 / 加载失败零平台"时，
     // 一律维持 skip，不让它被本地同名裁决 replace 掉（删源会覆盖用户的禁用/隔离治理）。
-    // after-import 停用豁免——那是灌入落库时的默认停用，不是用户意图（与 serverVeto 同口径）。
-    if (srvGoverned && srv.disableReason !== 'after-import') {
+    // after-import / load-failed 停用豁免——不是用户手动意图（load-failed 会被停用源复检自动启用，与 serverVeto 同口径）。
+    if (srvGoverned && srv.disableReason !== 'after-import' && srv.disableReason !== 'load-failed') {
       return { act: 'skip', why: '服务端源处于治理冻结态（整源禁用/隔离/全平台禁用/加载失败）→ 保留服务端，不覆盖用户治理' }
     }
 
@@ -5268,6 +5322,13 @@ class Hunter {
     if (lv && sv) {
       if (vc > 0) {
         return { act: 'replace', why: `同名，本地版本更高（${localVer} > ${srvVer}）→ 更新（删旧装新）` }
+      }
+      // 服务端平台被巡检自动关光（0 可用平台）：同版本但内容不同（非跨仓证明不同源）允许替换恢复可用性
+      if (vc === 0 && srvAutoAllOff && !provenDifferent && checked && newN > 0) {
+        if (c.replaceSameNameOnImport === false) {
+          return { act: 'rename', why: `服务端同名源平台全被巡检自动关闭（0 可用平台）但设置关闭了自动替换 → 改名并存` }
+        }
+        return { act: 'replace', why: `服务端同名源平台被巡检自动全关（可用平台 0），本地实测 ${newN} 个可用 → 替换以恢复可用` }
       }
       return { act: 'skip', why: `同名，服务端版本不低于本地（${srvVer} ≥ ${localVer}）→ 保留服务端` }
     }
@@ -5909,11 +5970,13 @@ class Hunter {
         } else if (v.act === 'replace') {
           this.log(`补测后改判：留本地（删旧装新）—— ${v.why}`, '灌入', 'info')
           item.replaceServer = srv
+          item.baseName = item.baseName || e.lxName || e.scriptName || e.name || ''
           item.why = `同名裁决：${v.why}${note}`
           delete item.skip
         } else if (v.act === 'rename') {
           this.log(`补测后改判：改名并存 —— ${v.why}`, '灌入', 'info')
           item.renameServer = srv
+          item.baseName = item.baseName || e.lxName || e.scriptName || e.name || ''
           item.why = `同名裁决：${v.why}${note}`
           delete item.skip
         } else if (v.act === 'synced') {
@@ -5997,6 +6060,7 @@ class Hunter {
         if (v.act === 'replace') {
           this.log(`补测后改判：留本地（删旧装新）—— ${v.why}`, '灌入', 'info')
           item.replaceServer = item.renameServer
+          item.baseName = item.baseName || e.lxName || e.scriptName || e.name || ''
           delete item.renameServer
         } else if (v.act === 'skip') {
           this.log(`补测后改判：保留服务端 —— ${v.why}`, '灌入', 'info')
@@ -6037,18 +6101,27 @@ class Hunter {
     const importedRecs = ctx.importedRecs || (ctx.importedHashes
       ? Object.keys(ctx.importedHashes).reduce((o, h) => { o[h] = { name: ctx.importedHashes[h], lxId: null }; return o }, {})
       : {})
-    const rank = (a, b) => (b.lastModified || 0) - (a.lastModified || 0) || usableCount(b) - usableCount(a) || String(a.id).localeCompare(String(b.id))
+    // 一次勾选同一音源的多个版本（v1.0.0 + v2.0.0）：精确名不同、base 相同 → 只留最高版本，
+    // 否则两条都会去 replace 服务端同一条旧版（P-1411 P0，实机复现出「（副本2）」并列条目）。
+    // 先算 skipByBase，再从 nbest（同精确名分组）里剔除已被 skipByBase 判跳的条目——
+    // 否则「base 去重留 A、nbest 精确名去重又把 A 跳掉留 B、最后 B 被 skipByBase 跳掉」三条全 skip（P0-1）。
+    const skipByBase = planBaseDedupe(targets, cfg)
+    const rank = (a, b) => {
+      // 版本口径与 planBaseDedupe 一致：双方都能解析出多段版本号且不同时版本高者优先，否则退回修改时间
+      const va = versionNum(verLabel(a.scriptVersion || a.lxName || a.scriptName || a.name))
+      const vb = versionNum(verLabel(b.scriptVersion || b.lxName || b.scriptName || b.name))
+      if (va && vb && cmpVersion(va, vb) !== 0) return -cmpVersion(va, vb)
+      return (b.lastModified || 0) - (a.lastModified || 0) || usableCount(b) - usableCount(a) || String(a.id).localeCompare(String(b.id))
+    }
     const groups = {}, ngroups = {}, best = {}, nbest = {}
     for (const e of targets) {
       if (e.contentHash) (groups[e.contentHash] = groups[e.contentHash] || []).push(e)
+      if (skipByBase[e.id]) continue
       const nm = normName(e.lxName || e.scriptName || e.name)
       if (nm) (ngroups[nm] = ngroups[nm] || []).push(e)
     }
     for (const k of Object.keys(groups)) { groups[k].sort(rank); best[k] = groups[k][0] }
     for (const k of Object.keys(ngroups)) { ngroups[k].sort(rank); nbest[k] = ngroups[k][0] }
-    // 一次勾选同一音源的多个版本（v1.0.0 + v2.0.0）：精确名不同、base 相同 → 只留最高版本，
-    // 否则两条都会去 replace 服务端同一条旧版（P-1411 P0，实机复现出「（副本2）」并列条目）。
-    const skipByBase = planBaseDedupe(targets, cfg)
     const queue = []
     // 同名音源一律走同一套裁决（含 MusicSync）—— 同名/同内容该怎么处理与平台无关，
     // 区别只有「要不要改名」：名字不是 key 的平台（MusicSync）根本不需要改，
@@ -6122,10 +6195,17 @@ class Hunter {
         })
       } else if (e.contentHash && importedRecs[e.contentHash] &&
                  (!serverIds || importedRecs[e.contentHash].lxId == null || serverIds.has(importedRecs[e.contentHash].lxId))) {
-        // 本地账本说「灌过」，且服务端上那条确实还在 → 真的不用再灌。
-        // 若 serverIds 里没有它（网页端已删 / 换了账号 / 服务端重置），落到下面的分支重新灌 ——
-        // 这正是用户反馈的「已灌入的无法二次灌入」。
-        queue.push({ e, skip: `服务端已有同内容音源「${importedRecs[e.contentHash].name}」，无需重复灌入` })
+        // 本地账本说「灌过」，且服务端上那条确实还在 → 不重复上传。
+        // 但改走 sameContentServer 让执行期有机会对 after-import 停用补一次 toggle(true)（自愈灌入时启用失败）；
+        // serverList 查不到对应条目时（调用方只传了 serverIds）保留原 skip。
+        const lxId = importedRecs[e.contentHash].lxId
+        const srvHit = (lxId != null && (serverList.find(s => s && String(s.id) === String(lxId)) ||
+          (serverByName && Object.keys(serverByName).map(k => serverByName[k]).find(s => s && String(s.id) === String(lxId))))) || null
+        if (srvHit) {
+          queue.push({ e, sameContentServer: srvHit, fromLedger: true, why: `服务端已有同内容音源「${srvHit.name || importedRecs[e.contentHash].name}」` })
+        } else {
+          queue.push({ e, skip: `服务端已有同内容音源「${importedRecs[e.contentHash].name}」，无需重复灌入` })
+        }
       } else if (e.contentHash && best[e.contentHash] && best[e.contentHash] !== e) {
         queue.push({ e, skip: `与本次所选的「${best[e.contentHash].scriptName || best[e.contentHash].name}」内容相同，跳过` })
       } else if (nm && nbest[nm] && nbest[nm] !== e) {
@@ -6229,22 +6309,39 @@ class Hunter {
   async _uploadRenamed(svc, code, baseName, serverByName, used) {
     // 安全阀：脚本若自己校验名字，改名会把它改成「初始化失败」的坏源 —— 宁可不灌，
     // 也不要在服务端留一条看起来正常、实际跑不起来的音源（用户无从分辨）。
-    const origName = (extractMeta(code) || {}).name || ''
+    let bn = String(baseName == null ? '' : baseName).trim()
+    const metaNameRaw = (extractMeta(code) || {}).name || ''
+    const metaName = String(metaNameRaw || '').replace(/\s*\*\/[\s\S]*$/, '').replace(/\s+@[a-zA-Z]+\s+[\s\S]*$/, '').trim()
+    // 防御脏名：baseName 为空或为字面量 undefined（副本N）时回退脚本 @name；两者皆无则拒绝上传
+    if (!bn || /^undefined($|[（(])/.test(bn)) bn = metaName
+    if (!bn || /^undefined($|[（(])/.test(bn)) {
+      return { success: false, renameUnsafe: true, message: '缺少可用的脚本原名（baseName 与 @name 均无效），拒绝改名上传以防生成 undefined 名称' }
+    }
+    const origName = metaName
     if (renameSelfCheck(code, origName)) {
-      this.log(`跳过改名：脚本「${origName || baseName}」内部会校验自身名称，改名会让它初始化失败`, '灌入', 'warn')
+      this.log(`跳过改名：脚本「${origName || bn}」内部会校验自身名称，改名会让它初始化失败`, '灌入', 'warn')
       return {
         success: false,
         renameUnsafe: true,
-        message: `该脚本内部校验自身名称（@name 被引用 ${String(origName || baseName)}），改名会让它初始化失败 → 未改名上传。` +
+        message: `该脚本内部校验自身名称（@name 被引用 ${String(origName || bn)}），改名会让它初始化失败 → 未改名上传。` +
           '处理办法：到设置里保持「同名自动替换」开启（先删旧再传新），或先手动删掉服务端上的同名音源再灌入'
       }
     }
-    let newName = this._uniqueRename(baseName, serverByName, used)
+    let newName = this._uniqueRename(bn, serverByName || {}, used || new Set())
     for (let attempt = 0; attempt < 4; attempt++) {
       const renamed = renameScriptContent(code, newName)
+      // 改名后自校验：脚本原本声明了 @name 时，改后提取出的名字必须确实是 newName（防假改名）；
+      // 原脚本无 @name 时靠 lxserver 按 filename 兜底，放行。
+      if (origName) {
+        const postRaw = (extractMeta(renamed) || {}).name || ''
+        const postName = String(postRaw || '').replace(/\s*\*\/[\s\S]*$/, '').replace(/\s+@[a-zA-Z]+\s+[\s\S]*$/, '').trim()
+        if (postName !== newName) {
+          return { success: false, renameUnsafe: true, message: `改名后校验未通过（期望 @name=${newName}，实际 ${postName || '空'}），拒绝上传` }
+        }
+      }
       const ur = await svc.adapter.upload(svc.acct, renamed, newName)
       if (ur.success) return ur
-      if (ur.message && /已存在/.test(ur.message)) { newName = this._uniqueRename(baseName, serverByName, used); continue }
+      if (ur.message && /已存在/.test(ur.message)) { newName = this._uniqueRename(bn, serverByName || {}, used || new Set()); continue }
       return ur
     }
     return { success: false, message: '改名后仍上传失败（已存在）' }
@@ -6319,6 +6416,10 @@ class Hunter {
 
   /** 为「同名不同内容」生成不与服务端撞名的展示名（用于改名上传） */
   _uniqueRename(baseName, serverByName, used) {
+    baseName = String(baseName == null ? '' : baseName).trim()
+    if (!baseName || /^undefined($|[（(])/.test(baseName)) baseName = 'source'
+    serverByName = serverByName || {}
+    used = used || new Set()
     const orig = normName(baseName)
     for (let i = 2; i <= 999; i++) {
       const cand = `${baseName}（副本${i}）`

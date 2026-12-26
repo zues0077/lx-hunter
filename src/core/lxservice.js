@@ -281,7 +281,8 @@ async function remove(cfg, id, opts) {
   const owner = opts && opts.owner
   const username = (owner && owner !== 'open' && owner !== '_open' && owner !== 'default') ? owner : 'default'
   const r = await req(cfg, 'POST', '/api/custom-source/delete', {
-    id, username
+    id, username,
+    ...(opts && opts.trashedBy === 'replace' ? { trashedBy: 'replace' } : {})
   }, 120000)
   if (!r.ok) return { success: false, message: (r.data && r.data.error) || `HTTP ${r.status}` }
   if (r.data && r.data.success === false) return { success: false, message: (r.data && (r.data.error || r.data.message)) || '删除失败' }
